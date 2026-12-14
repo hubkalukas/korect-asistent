@@ -120,6 +120,8 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
     private var podiumLoggedForSession: Boolean = false
     private var latestBoostX: Float = 0.50f
     private var latestBoostY: Float = 0.78f
+    private var latestHasBoostButton: Boolean = false
+    private var lastCorrectInventoryCount: Int = 0
 
     fun attachWebView(webView: WebView?) {
         webViewRef = webView?.let { WeakReference(it) }
@@ -343,6 +345,8 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
         lastGeminiClassifyAt = 0L
         autoDetectedMode = cfg.gameMode
         podiumLoggedForSession = false
+        latestHasBoostButton = false
+        lastCorrectInventoryCount = 0
     }
 
     private fun startDomMonitorLoop() {
@@ -376,9 +380,19 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
 
         // Aktualizuj N / index otázky a případnou pozici boost tlačítka z DOMu
         accuracyPlanner.updateFromDom(snap.questionIndex, snap.totalQuestions)
+        latestHasBoostButton = snap.hasBoostHoldButton
         if (snap.boostButtonX != null && snap.boostButtonY != null) {
             latestBoostX = snap.boostButtonX.coerceIn(0.08f, 0.92f)
             latestBoostY = snap.boostButtonY.coerceIn(0.12f, 0.92f)
+        }
+
+        // Robot Run: pokud přibyl zelený bod v check-mark-inventory, okamžitě víme, že minulá odpověď byla SPRÁVNĚ!
+        val invCount = snap.correctInventoryCount
+        if (invCount != null) {
+            if (awaitingFeedbackForQuestion && invCount > lastCorrectInventoryCount) {
+                recordQuestionFeedback(wasCorrect = true, hapticEnabled = cfg.hapticFeedback)
+            }
+            lastCorrectInventoryCount = invCount
         }
 
         _uiState.update {
@@ -462,25 +476,8 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
 
             KahootPagePhase.FEEDBACK -> {
                 if (awaitingFeedbackForQuestion && snap.feedbackResult != FeedbackOutcome.UNKNOWN) {
-                    awaitingFeedbackForQuestion = false
                     val correct = snap.feedbackResult == FeedbackOutcome.CORRECT
-                    accuracyPlanner.recordOutcome(correct)
-                    mistakeMemory.recordResult(
-                        questionText = lastAnsweredQuestionText,
-                        optionTexts = lastAnsweredOptionTexts,
-                        chosenOptionTexts = lastAnsweredChosenTexts,
-                        chosenTypedAnswer = lastAnsweredTypedText,
-                        wasCorrect = correct
-                    )
-                    refreshMemoryStats()
-                    val acc = accuracyPlanner.snapshot()
-                    _uiState.update { it.copy(accuracy = acc) }
-                    addLog(
-                        if (correct) "Vyhodnoceno: Správně ✓ (zapamatováno)" else "Vyhodnoceno: Špatně ✗ (vyloučeno z příště)",
-                        "Stav: ${acc.actualCorrect} ✓ / ${acc.actualWrong} ✗ (${acc.currentAccuracyPercent} %) • ${acc.summaryCz}",
-                        if (correct) LogSeverity.SUCCESS else LogSeverity.WARNING
-                    )
-                    if (cfg.hapticFeedback) pulseHaptic(correct)
+                    recordQuestionFeedback(wasCorrect = correct, hapticEnabled = cfg.hapticFeedback)
                 }
                 // V Kahoot Assignment může být na Feedback obrazovce rovnou tlačítko Next,
                 // klikáme na něj až po potvrzení výsledku a s bezpečnostní pauzou.
@@ -695,6 +692,28 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
      *    (prochází isTrusted=true v Reactu / Kahoot.it!).
      * 2) Jako pojistku pro Multi-Select Submit nebo pozadí doplní i JS Pointer/Mouse/Click event.
      */
+    private fun recordQuestionFeedback(wasCorrect: Boolean, hapticEnabled: Boolean) {
+        if (!awaitingFeedbackForQuestion) return
+        awaitingFeedbackForQuestion = false
+        accuracyPlanner.recordOutcome(wasCorrect)
+        mistakeMemory.recordResult(
+            questionText = lastAnsweredQuestionText,
+            optionTexts = lastAnsweredOptionTexts,
+            chosenOptionTexts = lastAnsweredChosenTexts,
+            chosenTypedAnswer = lastAnsweredTypedText,
+            wasCorrect = wasCorrect
+        )
+        refreshMemoryStats()
+        val acc = accuracyPlanner.snapshot()
+        _uiState.update { it.copy(accuracy = acc) }
+        addLog(
+            if (wasCorrect) "Vyhodnoceno: Správně ✓ (zapamatováno)" else "Vyhodnoceno: Špatně ✗ (vyloučeno z příště)",
+            "Stav: ${acc.actualCorrect} ✓ / ${acc.actualWrong} ✗ (${acc.currentAccuracyPercent} %) • ${acc.summaryCz}",
+            if (wasCorrect) LogSeverity.SUCCESS else LogSeverity.WARNING
+        )
+        if (hapticEnabled) pulseHaptic(wasCorrect)
+    }
+
     private suspend fun performReliableOptionClick(
         webView: WebView,
         snap: KahootDomSnapshot,
@@ -713,14 +732,22 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
                     touchInjector.tapNormalized(webView, cx, cy)
                     tappedNatively = true
                     if (chosenIndices.size > 1) {
-                        delay(110L)
+                        delay(120L)
                     }
                 }
             }
         }
         if (isMultiSubmit) {
-            delay(180L)
-            evalJs(webView, KahootDomScripts.clickAnswersJs(emptyList(), clickSubmit = true))
+            delay(200L)
+            val sx = snap.submitButtonX
+            val sy = snap.submitButtonY
+            if (sx != null && sy != null) {
+                withContext(Dispatchers.Main) {
+                    touchInjector.tapNormalized(webView, sx.coerceIn(0.08f, 0.92f), sy.coerceIn(0.10f, 0.94f))
+                }
+            } else {
+                evalJs(webView, KahootDomScripts.clickAnswersJs(emptyList(), clickSubmit = true))
+            }
         } else if (!tappedNatively) {
             evalJs(webView, KahootDomScripts.clickAnswersJs(chosenIndices, clickSubmit = false))
         }
@@ -815,17 +842,21 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
                     }
 
                     withContext(Dispatchers.Main) {
-                        when (currentArenaMode) {
-                            KahootGameMode.SUBMARINE_SQUAD -> {
-                                touchInjector.setHoldBoost(wv, visionFrame.shouldHoldBoost, latestBoostX, latestBoostY)
+                        when {
+                            // Pokud je na obrazovce velké tlačítko Boost (Robot Run Level 1 "Zum Boosten halten" / Submarine Squad),
+                            // VŽDY jej nativně drž přesně uprostřed!
+                            latestHasBoostButton || currentArenaMode == KahootGameMode.SUBMARINE_SQUAD -> {
+                                touchInjector.setHoldBoost(wv, true, latestBoostX, latestBoostY)
                             }
-                            KahootGameMode.TREASURE_TROVE, KahootGameMode.TALLEST_TOWER -> {
+                            currentArenaMode == KahootGameMode.TREASURE_TROVE || currentArenaMode == KahootGameMode.TALLEST_TOWER -> {
+                                touchInjector.setHoldBoost(wv, false)
                                 val target = visionFrame.safeTarget
                                 if (visionFrame.shouldTapTarget && target != null) {
                                     touchInjector.tapNormalized(wv, target.normX, target.normY)
                                 }
                             }
                             else -> {
+                                touchInjector.setHoldBoost(wv, false)
                                 // ROBOT_RUN_SAFE_ZONE („zelené pole, aby tě to neusmažilo“) + obecné arény
                                 val target = visionFrame.safeTarget
                                 val moving = target != null && (visionFrame.steeringDx != 0f || visionFrame.steeringDy != 0f)
@@ -913,6 +944,9 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
         val qIdx = if (obj.isNull("questionIndex")) null else obj.optInt("questionIndex", -1).takeIf { it > 0 }
         val totalQ = if (obj.isNull("totalQuestions")) null else obj.optInt("totalQuestions", -1).takeIf { it > 0 }
 
+        val submitX = if (obj.isNull("submitButtonX")) null else obj.optDouble("submitButtonX").toFloat()
+        val submitY = if (obj.isNull("submitButtonY")) null else obj.optDouble("submitButtonY").toFloat()
+        val invCount = if (obj.isNull("correctInventoryCount")) null else obj.optInt("correctInventoryCount", -1).takeIf { it >= 0 }
         val boostX = if (obj.isNull("boostButtonX")) null else obj.optDouble("boostButtonX").toFloat()
         val boostY = if (obj.isNull("boostButtonY")) null else obj.optDouble("boostButtonY").toFloat()
 
@@ -927,7 +961,10 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
             options = optionsList,
             hasMedia = obj.optBoolean("hasMedia", false),
             hasSubmitButton = obj.optBoolean("hasSubmitButton", false),
+            submitButtonX = submitX,
+            submitButtonY = submitY,
             feedbackResult = fb,
+            correctInventoryCount = invCount,
             hasNextButton = obj.optBoolean("hasNextButton", false),
             hasCanvas = obj.optBoolean("hasCanvas", false),
             hasBoostHoldButton = obj.optBoolean("hasBoostHoldButton", false),

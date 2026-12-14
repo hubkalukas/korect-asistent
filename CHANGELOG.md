@@ -1,5 +1,12 @@
 # Changelog — Korect Asistent
 
+## v1.5.0 (2026-12-14) — Opravy ze živého testu reálného Kahoot Robot Runu
+- **Zásadní oprava čtení všech 4 možností odpovědí:** Odstraněno duplicitní načítání vnitřních `question-choice-text-*` elementů, které dříve uřezávalo žlutou (`[2]`) a zelenou (`[3]`) odpověď! Gemini teď vždy dostává všechny 4 možnosti přesně seřazené podle mřížky.
+- **Plná podpora Multi-Select na reálném Kahootu:** Čte i `<label data-functional-selector="answer-*">` a nativně klepá na tlačítko `Submit / Senden / Odeslat` přes `MotionEvent`.
+- **Automatické držení velkého zeleného Boost tlačítka v Robot Runu:** Rozpozná `button[data-functional-selector="action-button"]` (i bez textu, např. *Zum Boosten halten*) a drží jej přesně uprostřed po celou dobu boost fáze.
+- **100% funkční počítání `✓ / ✗` a učení z chyb v Robot Runu:** Detekuje zamknutá tlačítka (`disabled`), skutečný `[data-functional-selector="answer-result"]` (už neplete skryté „Falsch“ na aktivní otázce!) a živý přírůstek zelených teček `[data-functional-selector^="correct-answers-count-"]`.
+- **Přesná detekce koncové obrazovky (`/ranking`, `results-page`) a lobby (`/instructions`):** Už si neplete 3D Podium avatara (`avatar-pixi` canvas) s akční minihrou.
+
 ## v1.4.1 (2026-12-14)
 - **Klidný průzkum mapy (`Explore Patrol`) + sledování zelené okrajové šipky:** Když zelená zóna v Robot Runu není v záběru (je na druhé straně mapy), AI nejdřív zkontroluje okraje obrazovky (s 2-snímkovým filtrem proti probliknutí), a jinak po klidné 0,65s pauze plynule prochází nejdelší volné chodby mimo vánoční dárky a blesky — se zámkem směru a 0,6s cooldownem zatáčení, takže necuká a nešílí.
 

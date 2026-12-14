@@ -67,7 +67,15 @@ object KahootDomScripts {
                 const nickInput = Array.from(document.querySelectorAll('#nickname, input[name="nickname"], [data-functional-selector="username-input"], input[placeholder*="nickname" i], input[placeholder*="přezdívk" i]')).find(isVisible);
                 const spinBtn = Array.from(document.querySelectorAll('[data-functional-selector="nickname-generator-spin-button"], button[aria-label*="spin" i]')).find(isVisible);
 
-                // 3. Answer buttons (deduplicated & sorted visually top-to-bottom, left-to-right)
+                // 3. Answer buttons (ONLY enabled <button> or Multi-Select <label> with data-functional-selector="answer-*"; NEVER inner question-choice-text-* divs!)
+                const isAnswerEnabled = (el) => {
+                    if (!el) return false;
+                    if (el.disabled === true || el.getAttribute('aria-disabled') === 'true') return false;
+                    const innerInput = el.querySelector('input');
+                    if (innerInput && innerInput.disabled === true) return false;
+                    return true;
+                };
+
                 const dedupeAndSortButtons = (list) => {
                     const out = [];
                     for (const el of list) {
@@ -76,7 +84,7 @@ object KahootDomScripts {
                         if (r.width < 40 || r.height < 32) continue;
                         const dup = out.some(prev => {
                             const pr = prev.getBoundingClientRect();
-                            return Math.abs(pr.left - r.left) < 12 && Math.abs(pr.top - r.top) < 12;
+                            return Math.abs(pr.left - r.left) < 16 && Math.abs(pr.top - r.top) < 16;
                         });
                         if (!dup) out.push(el);
                     }
@@ -89,14 +97,16 @@ object KahootDomScripts {
                     return out;
                 };
 
-                let answerNodes = dedupeAndSortButtons(Array.from(document.querySelectorAll(
-                    '[data-functional-selector^="answer-"], [data-functional-selector^="question-choice-"], button[data-functional-selector*="choice"]'
+                const allAnswerEls = dedupeAndSortButtons(Array.from(document.querySelectorAll(
+                    'button[data-functional-selector^="answer-"], label[data-functional-selector^="answer-"]'
                 )));
+                const hasDisabledAnswerButtons = allAnswerEls.length >= 2 && allAnswerEls.every(el => !isAnswerEnabled(el));
+                let answerNodes = allAnswerEls.filter(isAnswerEnabled);
 
-                // Fallback: Kahoot 2x2 colored tiles if data-functional-selector changed or only matched partially
-                if (answerNodes.length < 2) {
+                // Fallback: Kahoot 2x2 colored tiles if data-functional-selector changed
+                if (allAnswerEls.length < 2) {
                     const candidateButtons = dedupeAndSortButtons(Array.from(document.querySelectorAll('button, [role="button"]')).filter(b => {
-                        if (!isVisible(b)) return false;
+                        if (!isVisible(b) || !isAnswerEnabled(b)) return false;
                         const r = b.getBoundingClientRect();
                         return r.width >= vw * 0.30 && r.height >= 42 && r.top >= vh * 0.25 && r.bottom <= vh * 0.96;
                     }));
@@ -129,13 +139,20 @@ object KahootDomScripts {
                 )).find(isVisible);
                 const hasTypeAnswer = !!typeAnswerInput;
 
-                // Submit button (for multi-select / type answer)
+                // Submit button (for multi-select / type answer — EN/CZ/DE "Senden" + exact coordinates for native tap!)
                 const submitBtn = Array.from(document.querySelectorAll('button')).find(b => {
                     if (!isVisible(b)) return false;
                     const sel = (b.getAttribute('data-functional-selector') || '').toLowerCase();
                     const t = (b.innerText || '').trim().toLowerCase();
-                    return sel.includes('submit') || t === 'submit' || t === 'odeslat' || t === 'potvrdit';
+                    return sel.includes('submit') || t === 'submit' || t === 'senden' || t === 'abschicken' || t === 'odeslat' || t === 'potvrdit';
                 });
+                let submitButtonX = null;
+                let submitButtonY = null;
+                if (submitBtn) {
+                    const sr = submitBtn.getBoundingClientRect();
+                    submitButtonX = (sr.left + sr.width * 0.5) / vw;
+                    submitButtonY = (sr.top + sr.height * 0.5) / vh;
+                }
 
                 // Question text (prefer explicit block-title, ignore short pills like "Quiz", fallback to widest text box above answers!)
                 let questionText = '';
@@ -219,9 +236,11 @@ object KahootDomScripts {
                     return sel.includes('next') || t === 'next' || t === 'next question' || t === 'další' || t === 'continue' || t === 'pokračovat';
                 });
 
-                const boostBtn = visibleButtons.find(b => {
+                // Robot Run / Submarine Squad Boost button (explicit data-functional-selector="action-button" even with empty text!)
+                const explicitActionBtn = Array.from(document.querySelectorAll('button[data-functional-selector="action-button"]')).find(isVisible);
+                const boostBtn = explicitActionBtn || visibleButtons.find(b => {
                     const t = (b.innerText || '').trim().toLowerCase();
-                    return t.includes('hold') || t.includes('boost') || t.includes('podrž') || t.includes('tap') || t.includes('drop');
+                    return t.includes('hold') || t.includes('boost') || t.includes('boosten') || t.includes('podrž') || t.includes('drop');
                 });
                 const hasBoostHoldButton = !!boostBtn;
                 let boostButtonX = null;
@@ -232,47 +251,64 @@ object KahootDomScripts {
                     boostButtonY = (br.top + br.height * 0.5) / vh;
                 }
 
-                // Feedback outcome detection (multilingual: EN/CZ/SK/DE + background color check!)
-                let feedbackResult = 'UNKNOWN';
-                const correctEl = Array.from(document.querySelectorAll('[data-functional-selector="correct-answer-result"], [data-functional-selector*="correct"]')).find(isVisible);
-                const incorrectEl = Array.from(document.querySelectorAll('[data-functional-selector="incorrect-answer-result"], [data-functional-selector*="incorrect"]')).find(isVisible);
-                const headText = lowerBody.slice(0, 260);
-                const hasWrongWord = /\b(incorrect|nesprávně|nesprávne|špatně|falsch|leider|wrong|time'?s up|zeit abgelaufen|čas vypršel|almost|better luck|daneben)\b/i.test(headText);
-                const hasCorrectWord = /\b(correct|správně|správne|richtig|genau|gut gemacht|brilliant|awesome|great job|answer streak|serie|\+\s*\d{2,4})\b/i.test(headText);
+                // Robot Run check-mark inventory count (correct-answers-count-1/2/3)
+                const correctInvCount = document.querySelectorAll('[data-functional-selector^="correct-answers-count-"]').length;
+                const hasCheckMarkInventory = !!document.querySelector('[data-functional-selector="check-mark-inventory"]');
 
-                if (incorrectEl || hasWrongWord) {
-                    feedbackResult = 'WRONG';
-                } else if (correctEl || hasCorrectWord) {
-                    feedbackResult = 'CORRECT';
-                } else if (options.length === 0 && !hasCanvas) {
-                    // Záložní detekce celoobrazovkového zeleného / červeného pozadí zpětné vazby
-                    const bgCheckNodes = [document.body, document.querySelector('main'), document.querySelector('#root > div')].filter(Boolean);
-                    for (const node of bgCheckNodes) {
-                        const bg = window.getComputedStyle(node).backgroundColor || '';
-                        const m = bg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
-                        if (m) {
-                            const r = parseInt(m[1], 10), g = parseInt(m[2], 10), b = parseInt(m[3], 10);
-                            if (g > 120 && g > r + 45 && g > b + 35) { feedbackResult = 'CORRECT'; break; }
-                            if (r > 165 && r > g + 75 && r > b + 45) { feedbackResult = 'WRONG'; break; }
+                // Feedback outcome detection (multilingual EN/CZ/SK/DE + Robot Run answer-result ONLY when buttons disabled or off question screen!)
+                let feedbackResult = 'UNKNOWN';
+                const answerResultEl = document.querySelector('[data-functional-selector="answer-result"]');
+                const answerResultText = answerResultEl ? (answerResultEl.innerText || '').trim().toLowerCase() : '';
+                const correctEl = Array.from(document.querySelectorAll('[data-functional-selector="correct-answer-result"]')).find(isVisible);
+                const incorrectEl = Array.from(document.querySelectorAll('[data-functional-selector="incorrect-answer-result"]')).find(isVisible);
+
+                if (hasDisabledAnswerButtons && answerResultText) {
+                    if (/\b(richtig|correct|správně|správne)\b/i.test(answerResultText)) {
+                        feedbackResult = 'CORRECT';
+                    } else if (/\b(falsch|incorrect|nesprávně|nesprávne|špatně|wrong)\b/i.test(answerResultText)) {
+                        feedbackResult = 'WRONG';
+                    }
+                } else if (options.length === 0) {
+                    const headText = lowerBody.slice(0, 260);
+                    const hasWrongWord = /\b(incorrect|nesprávně|nesprávne|špatně|falsch|leider|wrong|time'?s up|zeit abgelaufen|čas vypršel|almost|better luck|daneben)\b/i.test(headText);
+                    const hasCorrectWord = /\b(correct|správně|správne|richtig|genau|gut gemacht|brilliant|awesome|great job|answer streak|serie|\+\s*\d{2,4})\b/i.test(headText);
+                    if (incorrectEl || hasWrongWord) {
+                        feedbackResult = 'WRONG';
+                    } else if (correctEl || hasCorrectWord) {
+                        feedbackResult = 'CORRECT';
+                    } else if (!hasCanvas && !hasBoostHoldButton) {
+                        const bgCheckNodes = [document.body, document.querySelector('main'), document.querySelector('#root > div')].filter(Boolean);
+                        for (const node of bgCheckNodes) {
+                            const bg = window.getComputedStyle(node).backgroundColor || '';
+                            const m = bg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+                            if (m) {
+                                const r = parseInt(m[1], 10), g = parseInt(m[2], 10), b = parseInt(m[3], 10);
+                                if (g > 120 && g > r + 45 && g > b + 35) { feedbackResult = 'CORRECT'; break; }
+                                if (r > 165 && r > g + 75 && r > b + 45) { feedbackResult = 'WRONG'; break; }
+                            }
                         }
                     }
                 }
 
-                // Mode hint detection
+                // Mode hint detection (including real Kahoot /walking & theme-wrapper-walking!)
                 let detectedModeHint = 'AUTO';
-                if (/robot\s*run|safe\s*zone|laser|escape\s*the\s*robot|zelené\s*pole/i.test(lowerBody)) {
+                const isWalkingPage = url.includes('/walking') || !!document.querySelector('[data-functional-selector="walking-page"], [data-functional-selector="theme-wrapper-walking"]');
+                if (isWalkingPage || /robot\s*run|roboter-?rennen|safe\s*zone|laser|escape\s*the\s*robot|zelené\s*pole|zum\s*boosten\s*halten/i.test(lowerBody)) {
                     detectedModeHint = 'ROBOT_RUN_SAFE_ZONE';
-                } else if (/treasure\s*trove|catch\s*treasure|poklad/i.test(lowerBody)) {
+                } else if (/treasure\s*trove|schatztruhe|catch\s*treasure|poklad/i.test(lowerBody)) {
                     detectedModeHint = 'TREASURE_TROVE';
-                } else if (/tallest\s*tower|stack|power-?up|věž/i.test(lowerBody)) {
+                } else if (/tallest\s*tower|höchster\s*turm|stack|power-?up|věž/i.test(lowerBody)) {
                     detectedModeHint = 'TALLEST_TOWER';
-                } else if (/submarine|ponork|hold\s*to\s*boost/i.test(lowerBody)) {
+                } else if (/submarine|u-boot|ponork|hold\s*to\s*boost/i.test(lowerBody)) {
                     detectedModeHint = 'SUBMARINE_SQUAD';
-                } else if (/color\s*kingdom|lost\s*pyramid|chill\s*art|territory|kingdom/i.test(lowerBody)) {
+                } else if (/color\s*kingdom|königreich\s*der\s*farben|lost\s*pyramid|verlorene\s*pyramide|chill\s*art|coole\s*kunst/i.test(lowerBody)) {
                     detectedModeHint = 'COLOR_KINGDOMS';
                 }
 
-                // Phase classification (strict priority order!)
+                const isResultsPage = url.includes('/ranking') || !!document.querySelector('[data-functional-selector="results-page"], [data-functional-selector="podium-avatar"], [data-functional-selector="ranking-text"]');
+                const isLookUpScreen = /\b(schau mal hoch|look up|podívej se nahoru|get ready|loading|připrav se|načítání)\b/i.test(lowerBody);
+
+                // Phase classification (strict priority order verified on live Kahoot Robot Run!)
                 let phase = 'UNKNOWN';
                 if (hasCookie) {
                     phase = 'COOKIE_CONSENT';
@@ -282,30 +318,31 @@ object KahootDomScripts {
                     phase = 'ENTER_NICKNAME';
                 } else if (spinBtn && isVisible(spinBtn)) {
                     phase = 'SPIN_NICKNAME';
+                } else if (isResultsPage || /podium|final\s*score|assignment\s*completed|play\s*again|1st\s*place|konec\s*hry|výsledky\s*hry|ergebnisse/i.test(lowerBody)) {
+                    phase = 'PODIUM';
                 } else if (options.length >= 2 || hasTypeAnswer) {
                     phase = 'QUESTION_ACTIVE';
-                } else if (/podium|final\s*score|assignment\s*completed|play\s*again|1st\s*place|konec\s*hry|výsledky\s*hry/i.test(lowerBody)) {
-                    phase = 'PODIUM';
+                } else if (hasDisabledAnswerButtons || feedbackResult !== 'UNKNOWN') {
+                    phase = 'FEEDBACK';
                 } else if (/scoreboard|leaderboard|žebříček/i.test(lowerBody)) {
                     phase = 'SCOREBOARD';
-                } else if (feedbackResult !== 'UNKNOWN') {
-                    phase = 'FEEDBACK';
                 } else if (/how\s*confident|jak\s*si\s*jsi\s*jist|confidence/i.test(lowerBody)) {
                     phase = 'CONFIDENCE_PROMPT';
-                } else if (hasCanvas || detectedModeHint !== 'AUTO') {
+                } else if (hasBoostHoldButton || hasCanvas) {
                     phase = 'MINIGAME_ARENA';
-                } else if (/you're in|see your nickname|waiting for|čekání na|jste ve hře/i.test(lowerBody)) {
+                } else if (url.includes('/instructions') || /you're in|see your nickname|waiting for|čekání na|jste ve hře|du bist drin/i.test(lowerBody)) {
                     phase = 'LOBBY';
-                } else if (/get ready|loading|připrav se|načítání/i.test(lowerBody)) {
+                } else if (isLookUpScreen) {
                     phase = 'QUESTION_LOADING';
                 }
 
                 let questionType = 'QUIZ';
+                const hasCheckboxLabels = allAnswerEls.some(el => el.tagName.toLowerCase() === 'label');
                 if (hasTypeAnswer) {
                     questionType = 'TYPE_ANSWER';
                 } else if (options.length === 2) {
                     questionType = 'TRUE_FALSE';
-                } else if (submitBtn && options.length >= 3) {
+                } else if (submitBtn || hasCheckboxLabels) {
                     questionType = 'MULTI_SELECT';
                 }
 
@@ -320,7 +357,10 @@ object KahootDomScripts {
                     options: options,
                     hasMedia: hasMedia,
                     hasSubmitButton: !!submitBtn,
+                    submitButtonX: submitButtonX,
+                    submitButtonY: submitButtonY,
                     feedbackResult: feedbackResult,
+                    correctInventoryCount: hasCheckMarkInventory ? correctInvCount : null,
                     hasNextButton: hasNextButton,
                     hasCanvas: hasCanvas,
                     hasBoostHoldButton: hasBoostHoldButton,
@@ -425,7 +465,7 @@ object KahootDomScripts {
                     try { el.click(); } catch (e) {}
                 };
                 let nodes = Array.from(document.querySelectorAll(
-                    '[data-functional-selector^="answer-"], [data-functional-selector^="question-choice-"], button[data-functional-selector*="choice"]'
+                    'button[data-functional-selector^="answer-"], label[data-functional-selector^="answer-"]'
                 )).filter(isVis);
                 if (nodes.length < 2) {
                     const vw = window.innerWidth || 1;
@@ -456,7 +496,7 @@ object KahootDomScripts {
                             if (!isVis(b)) return false;
                             const sel = (b.getAttribute('data-functional-selector') || '').toLowerCase();
                             const t = (b.innerText || '').trim().toLowerCase();
-                            return sel.includes('submit') || t === 'submit' || t === 'odeslat' || t === 'potvrdit';
+                            return sel.includes('submit') || t === 'submit' || t === 'senden' || t === 'abschicken' || t === 'odeslat' || t === 'potvrdit';
                         });
                         if (submit) fireFullClick(submit);
                     }, 220);
