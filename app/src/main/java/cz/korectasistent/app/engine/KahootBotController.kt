@@ -1,0 +1,927 @@
+package cz.korectasistent.app.engine
+
+import android.app.Activity
+import android.app.Application
+import android.content.ContextWrapper
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Rect
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import android.util.Log
+import android.view.PixelCopy
+import android.webkit.WebView
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import cz.korectasistent.app.data.GeminiQuizClient
+import cz.korectasistent.app.data.SecureKeyVault
+import cz.korectasistent.app.model.BotLogEntry
+import cz.korectasistent.app.model.BotUiState
+import cz.korectasistent.app.model.FeedbackOutcome
+import cz.korectasistent.app.model.KahootDomSnapshot
+import cz.korectasistent.app.model.KahootGameMode
+import cz.korectasistent.app.model.KahootOptionDom
+import cz.korectasistent.app.model.KahootPagePhase
+import cz.korectasistent.app.model.LogSeverity
+import cz.korectasistent.app.model.MinigameControlMode
+import cz.korectasistent.app.model.QuestionType
+import cz.korectasistent.app.model.ResponseSpeed
+import cz.korectasistent.app.model.SessionConfig
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.lang.ref.WeakReference
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlin.coroutines.resume
+import kotlin.random.Random
+
+/**
+ * Hlavní orchestrátor AI hráče Korect Asistent:
+ * - Řídí životní cyklus Kahoot WebView (připojení přes PIN/URL, přezdívka, otázky, Scoreboard, Podium)
+ * - Aplikuje strategii „špatné otázky až na úplný konec“ (AccuracyPlanner)
+ * - Během akčních miniher (Robot Run / Zelené pole, Treasure Trove, Tallest Tower, Submarine, Color Kingdoms)
+ *   přepíná na rychlou 15 FPS CV smyčku + nativní dotykové gesta a směrové klávesy
+ */
+class KahootBotController(application: Application) : AndroidViewModel(application) {
+
+    val vault = SecureKeyVault(application)
+    private val geminiClient = GeminiQuizClient()
+    private val accuracyPlanner = AccuracyPlanner()
+    private val visionEngine = MinigameVisionEngine()
+    private val touchInjector = TouchInjector()
+
+    private var webViewRef: WeakReference<WebView>? = null
+    private var domLoopJob: Job? = null
+    private var minigameLoopJob: Job? = null
+    private var logIdCounter = 1L
+
+    private val _config = MutableStateFlow(
+        SessionConfig(
+            nickname = vault.getLastNickname(),
+            targetAccuracyPercent = vault.getDefaultTargetPercent(),
+            gameMode = vault.getDefaultMode(),
+            responseSpeed = vault.getDefaultSpeed(),
+            controlMode = vault.getDefaultControlMode(),
+            showCvOverlay = vault.isShowCvOverlay(),
+            hapticFeedback = vault.isHapticEnabled()
+        )
+    )
+    val config: StateFlow<SessionConfig> = _config.asStateFlow()
+
+    private val _uiState = MutableStateFlow(
+        BotUiState(
+            hasApiKey = vault.hasApiKey(),
+            maskedApiKey = vault.getMaskedApiKey(),
+            accuracy = accuracyPlanner.snapshot()
+        )
+    )
+    val uiState: StateFlow<BotUiState> = _uiState.asStateFlow()
+
+    // Stav deduplikace pro otázky a zpětnou vazbu
+    private var lastSubmittedPinAt = 0L
+    private var lastSubmittedNickAt = 0L
+    private var lastSolvedFingerprint: String? = null
+    private var solvingInProgress = false
+    private var awaitingFeedbackForQuestion = false
+    private var lastNextClickAt = 0L
+    private var lastMinigameDomClickAt = 0L
+    private var lastGeminiClassifyAt = 0L
+    private var autoDetectedMode: KahootGameMode = KahootGameMode.AUTO
+    private var offlineTestAiActive: Boolean = false
+    private var podiumLoggedForSession: Boolean = false
+    private var latestBoostX: Float = 0.50f
+    private var latestBoostY: Float = 0.78f
+
+    fun attachWebView(webView: WebView?) {
+        webViewRef = webView?.let { WeakReference(it) }
+    }
+
+    fun updateConfig(transform: (SessionConfig) -> SessionConfig) {
+        _config.update(transform)
+        val current = _config.value
+        vault.saveLastNickname(current.nickname)
+        vault.saveDefaultTargetPercent(current.targetAccuracyPercent)
+        vault.saveDefaultMode(current.gameMode)
+        vault.saveDefaultSpeed(current.responseSpeed)
+        vault.saveDefaultControlMode(current.controlMode)
+        vault.saveShowCvOverlay(current.showCvOverlay)
+        vault.saveHapticEnabled(current.hapticFeedback)
+        accuracyPlanner.updateTargetPercent(current.targetAccuracyPercent)
+        _uiState.update { it.copy(accuracy = accuracyPlanner.snapshot()) }
+    }
+
+    fun saveApiKey(rawKey: String) {
+        vault.saveApiKey(rawKey)
+        refreshApiKeyState()
+        addLog("API klíč uložen", "Zašifrováno v Android Keystore.", LogSeverity.SUCCESS)
+    }
+
+    fun clearApiKey() {
+        vault.clearApiKey()
+        refreshApiKeyState()
+        addLog("API klíč odstraněn", "Zadej nový klíč před spuštěním hry.", LogSeverity.WARNING)
+    }
+
+    suspend fun testApiKey(candidateKey: String? = null): Result<String> {
+        val key = candidateKey?.takeIf { it.isNotBlank() } ?: vault.getApiKey().orEmpty()
+        return geminiClient.testApiKey(key)
+    }
+
+    private fun refreshApiKeyState() {
+        _uiState.update {
+            it.copy(
+                hasApiKey = vault.hasApiKey(),
+                maskedApiKey = vault.getMaskedApiKey()
+            )
+        }
+    }
+
+    fun startSession() {
+        val cfg = _config.value
+        val isLocalTestUrl = cfg.normalizedStartUrl().startsWith("file:///android_asset/")
+        val apiKey = vault.getApiKey()
+        if (apiKey.isNullOrBlank() && !isLocalTestUrl) {
+            _uiState.update { it.copy(lastError = "Nejprve ulož svůj Gemini API klíč v záložce Nastavení.") }
+            return
+        }
+        if (cfg.pinOrUrl.isBlank()) {
+            _uiState.update { it.copy(lastError = "Zadej Kahoot Game PIN nebo odkaz na Kahoot.") }
+            return
+        }
+        if (cfg.nickname.isBlank()) {
+            _uiState.update { it.copy(lastError = "Zadej přezdívku, pod kterou má AI hrát.") }
+            return
+        }
+
+        offlineTestAiActive = isLocalTestUrl && apiKey.isNullOrBlank()
+        launchSessionInternal(cfg)
+    }
+
+    /**
+     * Spustí vestavěný realistický testovací Kahoot (všech 5 herních módů) přímo v reálném WebView.
+     */
+    fun startBuiltInKahootTest(
+        mode: KahootGameMode,
+        targetAccuracyPercent: Int = _config.value.targetAccuracyPercent,
+        useOfflineTestAi: Boolean = true
+    ) {
+        val testUrl = "file:///android_asset/kahoot_test_suite.html?mode=${mode.name}"
+        val testCfg = _config.value.copy(
+            pinOrUrl = testUrl,
+            nickname = _config.value.nickname.ifBlank { "KorectAI" },
+            targetAccuracyPercent = targetAccuracyPercent.coerceIn(50, 100),
+            gameMode = mode,
+            responseSpeed = ResponseSpeed.TURBO,
+            fallbackQuestionCount = 10
+        )
+        _config.value = testCfg
+        offlineTestAiActive = useOfflineTestAi || vault.getApiKey().isNullOrBlank()
+        launchSessionInternal(testCfg)
+    }
+
+    /**
+     * Otevře reálné https://kahoot.it/ v režimu živé DOM diagnostiky (i bez API klíče)
+     * pro vývoj a kontrolu selektorů.
+     */
+    fun startLiveDomInspector(url: String = "https://kahoot.it/") {
+        val inspectCfg = _config.value.copy(
+            pinOrUrl = url,
+            nickname = _config.value.nickname.ifBlank { "KorectDev" },
+            gameMode = KahootGameMode.AUTO
+        )
+        _config.value = inspectCfg
+        offlineTestAiActive = false
+        launchSessionInternal(inspectCfg)
+    }
+
+    suspend fun exportDomDiagnostic(): String {
+        val wv = webViewRef?.get() ?: return "{\"error\":\"WebView není připojen\"}"
+        val raw = evalJs(wv, KahootDomScripts.EXPORT_DOM_DIAGNOSTIC_JS) ?: return "{\"error\":\"Prázdná odpověď\"}"
+        val decoded = decodeJsStringResult(raw) ?: raw
+        Log.i("KorectAsistentDOM", decoded)
+        addLog("Dev DOM Export uložen", "Výpis DOMu byl zkopírován do schránky i Logcatu.", LogSeverity.INFO)
+        return decoded
+    }
+
+    private fun launchSessionInternal(cfg: SessionConfig) {
+        resetRuntimeCounters(cfg)
+        _uiState.update {
+            it.copy(
+                isRunning = true,
+                isPaused = false,
+                phase = KahootPagePhase.UNKNOWN,
+                activeMode = cfg.gameMode,
+                statusBannerCz = "Připojuji se ke hře Kahoot…",
+                accuracy = accuracyPlanner.snapshot(),
+                latestVisionFrame = null,
+                lastError = null
+            )
+        }
+
+        addLog(
+            "AI hráč spuštěn",
+            "PIN/URL: ${cfg.pinOrUrl.trim()} • Přezdívka: ${cfg.nickname.trim()} • Cíl: ${cfg.targetAccuracyPercent} % (chyby až na konci)${if (offlineTestAiActive) " • Testovací offline AI" else ""}",
+            LogSeverity.INFO
+        )
+
+        val startUrl = cfg.normalizedStartUrl()
+        viewModelScope.launch(Dispatchers.Main) {
+            delay(150)
+            webViewRef?.get()?.loadUrl(startUrl)
+        }
+
+        startDomMonitorLoop()
+    }
+
+    fun togglePause() {
+        val nowPaused = !_uiState.value.isPaused
+        if (nowPaused) {
+            stopMinigameLoop()
+            touchInjector.releaseAll(webViewRef?.get())
+        }
+        _uiState.update {
+            it.copy(
+                isPaused = nowPaused,
+                statusBannerCz = if (nowPaused) "Pozastaveno — můžeš hrát ručně" else "AI převzalo řízení"
+            )
+        }
+        addLog(
+            if (nowPaused) "Ruční režim (Pauza)" else "AI obnoveno",
+            if (nowPaused) "Můžeš přímo klikat v Kahootu." else "AI pokračuje ve hře.",
+            LogSeverity.INFO
+        )
+    }
+
+    fun stopSession() {
+        domLoopJob?.cancel()
+        domLoopJob = null
+        stopMinigameLoop()
+        touchInjector.releaseAll(webViewRef?.get())
+        _uiState.update {
+            it.copy(
+                isRunning = false,
+                isPaused = false,
+                statusBannerCz = "Relace ukončena",
+                latestVisionFrame = null
+            )
+        }
+        addLog("Relace zastavena", "AI hráč byl vypnut.", LogSeverity.WARNING)
+    }
+
+    fun clearError() {
+        _uiState.update { it.copy(lastError = null) }
+    }
+
+    private fun resetRuntimeCounters(cfg: SessionConfig) {
+        accuracyPlanner.reset(cfg.targetAccuracyPercent, cfg.fallbackQuestionCount)
+        visionEngine.resetTracking()
+        lastSubmittedPinAt = 0L
+        lastSubmittedNickAt = 0L
+        lastSolvedFingerprint = null
+        solvingInProgress = false
+        awaitingFeedbackForQuestion = false
+        lastNextClickAt = 0L
+        lastMinigameDomClickAt = 0L
+        lastGeminiClassifyAt = 0L
+        autoDetectedMode = cfg.gameMode
+        podiumLoggedForSession = false
+    }
+
+    private fun startDomMonitorLoop() {
+        domLoopJob?.cancel()
+        domLoopJob = viewModelScope.launch {
+            while (isActive && _uiState.value.isRunning) {
+                if (!_uiState.value.isPaused) {
+                    val webView = webViewRef?.get()
+                    if (webView != null) {
+                        val snapshot = inspectDom(webView)
+                        if (snapshot != null) {
+                            handleDomSnapshot(webView, snapshot)
+                        }
+                    }
+                }
+                delay(420L)
+            }
+        }
+    }
+
+    private suspend fun handleDomSnapshot(webView: WebView, snap: KahootDomSnapshot) {
+        val cfg = _config.value
+        val now = System.currentTimeMillis()
+
+        // Aktualizuj detekovaný herní mód
+        if (cfg.gameMode == KahootGameMode.AUTO && snap.detectedModeHint != KahootGameMode.AUTO) {
+            autoDetectedMode = snap.detectedModeHint
+        }
+        val effectiveMode = if (cfg.gameMode != KahootGameMode.AUTO) cfg.gameMode else autoDetectedMode
+
+        // Aktualizuj N / index otázky a případnou pozici boost tlačítka z DOMu
+        accuracyPlanner.updateFromDom(snap.questionIndex, snap.totalQuestions)
+        if (snap.boostButtonX != null && snap.boostButtonY != null) {
+            latestBoostX = snap.boostButtonX.coerceIn(0.08f, 0.92f)
+            latestBoostY = snap.boostButtonY.coerceIn(0.12f, 0.92f)
+        }
+
+        _uiState.update {
+            it.copy(
+                phase = snap.phase,
+                activeMode = effectiveMode,
+                accuracy = accuracyPlanner.snapshot()
+            )
+        }
+
+        // Uvolni miniherní smyčku, pokud už nejsme v aréně
+        if (snap.phase != KahootPagePhase.MINIGAME_ARENA) {
+            stopMinigameLoop()
+        }
+
+        when (snap.phase) {
+            KahootPagePhase.COOKIE_CONSENT -> {
+                updateBanner("Zavírám cookies banner…")
+                evalJs(webView, KahootDomScripts.DISMISS_COOKIES_JS)
+            }
+
+            KahootPagePhase.ENTER_PIN -> {
+                val pin = cfg.extractedPin()
+                if (pin.isNotEmpty() && now - lastSubmittedPinAt > 3000L) {
+                    lastSubmittedPinAt = now
+                    updateBanner("Zadávám Game PIN $pin…")
+                    evalJs(webView, KahootDomScripts.fillPinJs(pin))
+                    addLog("Zadán Game PIN", "PIN: $pin", LogSeverity.INFO)
+                }
+            }
+
+            KahootPagePhase.ENTER_NICKNAME -> {
+                if (now - lastSubmittedNickAt > 3000L) {
+                    lastSubmittedNickAt = now
+                    updateBanner("Přihlašuji přezdívku ${cfg.nickname}…")
+                    evalJs(webView, KahootDomScripts.fillNicknameJs(cfg.nickname))
+                    addLog("Zadána přezdívka", "Hraju za: ${cfg.nickname}", LogSeverity.INFO)
+                }
+            }
+
+            KahootPagePhase.SPIN_NICKNAME -> {
+                if (now - lastSubmittedNickAt > 2500L) {
+                    lastSubmittedNickAt = now
+                    updateBanner("Host vyžaduje generátor přezdívky — spouštím Spin…")
+                    evalJs(webView, KahootDomScripts.CLICK_SPIN_NICKNAME_JS)
+                }
+            }
+
+            KahootPagePhase.LOBBY -> {
+                updateBanner("Jsem v lobby jako „${cfg.nickname}“ • Čekám na start hry")
+            }
+
+            KahootPagePhase.QUESTION_LOADING -> {
+                updateBanner("Připravuji se na další otázku…")
+            }
+
+            KahootPagePhase.QUESTION_ACTIVE -> {
+                val fingerprint = snap.questionFingerprint()
+                if (!solvingInProgress && fingerprint != lastSolvedFingerprint) {
+                    solveActiveQuestion(webView, snap, fingerprint)
+                }
+            }
+
+            KahootPagePhase.FEEDBACK -> {
+                if (awaitingFeedbackForQuestion && snap.feedbackResult != FeedbackOutcome.UNKNOWN) {
+                    awaitingFeedbackForQuestion = false
+                    val correct = snap.feedbackResult == FeedbackOutcome.CORRECT
+                    accuracyPlanner.recordOutcome(correct)
+                    val acc = accuracyPlanner.snapshot()
+                    _uiState.update { it.copy(accuracy = acc) }
+                    addLog(
+                        if (correct) "Vyhodnoceno: Správně ✓" else "Vyhodnoceno: Špatně ✗",
+                        "Stav: ${acc.actualCorrect} ✓ / ${acc.actualWrong} ✗ (${acc.currentAccuracyPercent} %) • ${acc.summaryCz}",
+                        if (correct) LogSeverity.SUCCESS else LogSeverity.WARNING
+                    )
+                    if (cfg.hapticFeedback) pulseHaptic(correct)
+                }
+                // V Kahoot Assignment může být na Feedback obrazovce rovnou tlačítko Next,
+                // klikáme na něj až po potvrzení výsledku a s bezpečnostní pauzou.
+                if (snap.hasNextButton && !awaitingFeedbackForQuestion && now - lastNextClickAt > 1800L) {
+                    lastNextClickAt = now
+                    updateBanner("Přecházím na Scoreboard / další obrazovku…")
+                    evalJs(webView, KahootDomScripts.CLICK_NEXT_SAFE_JS)
+                } else {
+                    updateBanner("Čekám na Scoreboard…")
+                }
+            }
+
+            KahootPagePhase.SCOREBOARD -> {
+                // Na Next klikáme bezpečně až tehdy, když je potvrzen Scoreboard
+                if (snap.hasNextButton && now - lastNextClickAt > 1500L) {
+                    lastNextClickAt = now
+                    updateBanner("Scoreboard potvrzen → Klikám Next question")
+                    evalJs(webView, KahootDomScripts.CLICK_NEXT_SAFE_JS)
+                } else {
+                    updateBanner("Scoreboard • Čekám na další otázku")
+                }
+            }
+
+            KahootPagePhase.CONFIDENCE_PROMPT -> {
+                if (now - lastMinigameDomClickAt > 1400L) {
+                    lastMinigameDomClickAt = now
+                    updateBanner("Volba jistoty (Confidence) → Potvrzuji")
+                    evalJs(webView, KahootDomScripts.CLICK_MINIGAME_DOM_ACTION_JS)
+                }
+            }
+
+            KahootPagePhase.MINIGAME_ARENA -> {
+                // Pokud jsme v režimu Color Kingdoms / Chill Art / Upgrade karty s tlačítky
+                if (!snap.hasCanvas && snap.actionButtonTexts.isNotEmpty() && now - lastMinigameDomClickAt > 1200L) {
+                    lastMinigameDomClickAt = now
+                    evalJs(webView, KahootDomScripts.CLICK_MINIGAME_DOM_ACTION_JS)
+                }
+                // Pokud je aktivní canvas aréna (Robot Run / Zelené pole, Treasure Trove, Tallest Tower, Submarine)
+                ensureMinigameLoopRunning(webView, effectiveMode, snap)
+            }
+
+            KahootPagePhase.PODIUM -> {
+                stopMinigameLoop()
+                val acc = accuracyPlanner.snapshot()
+                updateBanner("Hotovo! Výsledek: ${acc.actualCorrect} ✓ / ${acc.actualWrong} ✗ (${acc.currentAccuracyPercent} %)")
+                if (!podiumLoggedForSession) {
+                    podiumLoggedForSession = true
+                    Log.i(
+                        "KorectAsistentTest",
+                        "PODIUM mode=${effectiveMode.name} correct=${acc.actualCorrect} wrong=${acc.actualWrong} pct=${acc.currentAccuracyPercent} target=${acc.targetPercent}"
+                    )
+                    addLog(
+                        "Kvíz dokončen (Podium)",
+                        "Finální skóre: ${acc.actualCorrect} správně, ${acc.actualWrong} špatně (${acc.currentAccuracyPercent} % vs cíl ${acc.targetPercent} %).",
+                        LogSeverity.SUCCESS
+                    )
+                }
+            }
+
+            KahootPagePhase.UNKNOWN -> {
+                // Pokusíme se tiše zavřít případný cookie dialog
+                evalJs(webView, KahootDomScripts.DISMISS_COOKIES_JS)
+            }
+        }
+    }
+
+    private suspend fun solveActiveQuestion(
+        webView: WebView,
+        snap: KahootDomSnapshot,
+        fingerprint: String
+    ) {
+        solvingInProgress = true
+        lastSolvedFingerprint = fingerprint
+        val cfg = _config.value
+        val apiKey = vault.getApiKey().orEmpty()
+
+        try {
+            val shouldMiss = accuracyPlanner.shouldIntentionallyMissCurrentQuestion(
+                questionIndexFromDom = snap.questionIndex,
+                totalQuestionsFromDom = snap.totalQuestions
+            )
+
+            val qLabel = snap.questionIndex?.let { idx ->
+                val tot = snap.totalQuestions?.let { "/$it" } ?: ""
+                "Otázka $idx$tot"
+            } ?: "Otázka"
+
+            updateBanner(
+                if (shouldMiss) "$qLabel • Koncovka: připravuji záměrnou chybu…"
+                else "$qLabel • Gemini analyzuje správnou odpověď…"
+            )
+
+            val decision = if (offlineTestAiActive && snap.url.startsWith("file:///android_asset/kahoot_test_suite.html")) {
+                solveLocalHarnessQuestion(webView, snap)
+            } else {
+                // Pokud má otázka obrázek nebo možnosti bez textu, pořiď rychlý screenshot WebView
+                val needsScreenshot = snap.hasMedia || snap.options.any { it.text.isBlank() } || snap.questionText.isBlank()
+                val screenshot = if (needsScreenshot) captureWebViewBitmap(webView, maxWidth = 720) else null
+
+                val result = geminiClient.solveQuestion(apiKey, snap, screenshot)
+                screenshot?.recycle()
+
+                result.getOrElse { err ->
+                    addLog("$qLabel • Chyba AI", err.message ?: "Neznámá chyba", LogSeverity.ERROR)
+                    _uiState.update { it.copy(lastError = err.message) }
+                    return
+                }
+            }
+
+            // Nastavitelné přirozené tempo odpovědi
+            val delayRange = cfg.responseSpeed
+            val waitMs = Random.nextLong(delayRange.minDelayMs, delayRange.maxDelayMs + 1)
+            val remainingDelay = (waitMs - decision.latencyMs).coerceAtLeast(120L)
+            delay(remainingDelay)
+
+            if (!_uiState.value.isRunning || _uiState.value.isPaused) return
+
+            if (snap.questionType == QuestionType.TYPE_ANSWER) {
+                val answerToType = if (shouldMiss) {
+                    decision.typedWrongAnswer ?: "nevim"
+                } else {
+                    decision.typedAnswer ?: ""
+                }
+                evalJs(webView, KahootDomScripts.typeAnswerJs(answerToType))
+                awaitingFeedbackForQuestion = true
+                addLog(
+                    if (shouldMiss) "$qLabel • Záměrná chyba (text)" else "$qLabel • Odpověď zapsána",
+                    "„$answerToType“ • ${decision.modelUsed} (${decision.latencyMs} ms)",
+                    if (shouldMiss) LogSeverity.INTENTIONAL_MISS else LogSeverity.SUCCESS
+                )
+            } else {
+                val chosenIndices = if (shouldMiss) {
+                    val wrong = decision.wrongIndices.firstOrNull()
+                        ?: (0 until snap.options.size).firstOrNull { it !in decision.correctIndices }
+                        ?: 0
+                    listOf(wrong)
+                } else {
+                    decision.correctIndices.ifEmpty { listOf(0) }
+                }
+
+                val isMulti = snap.questionType == QuestionType.MULTI_SELECT && snap.hasSubmitButton
+                evalJs(webView, KahootDomScripts.clickAnswersJs(chosenIndices, clickSubmit = isMulti))
+                awaitingFeedbackForQuestion = true
+
+                val chosenText = chosenIndices.joinToString(", ") { idx ->
+                    val opt = snap.options.getOrNull(idx)
+                    if (opt != null && opt.text.isNotBlank()) "#${idx + 1} ${opt.text.take(36)}" else "Možnost #${idx + 1}"
+                }
+
+                addLog(
+                    if (shouldMiss) "$qLabel • ZÁMĚRNÁ CHYBA (koncovka)" else "$qLabel • Odpověď kliknuta",
+                    "$chosenText • ${decision.modelUsed} (${decision.latencyMs} ms)\n${decision.explanation}".trim(),
+                    if (shouldMiss) LogSeverity.INTENTIONAL_MISS else LogSeverity.SUCCESS
+                )
+                updateBanner(
+                    if (shouldMiss) "$qLabel • Odeslána záměrná chyba → čekám na výsledek"
+                    else "$qLabel • Odesláno ($chosenText) → čekám na výsledek"
+                )
+            }
+        } finally {
+            solvingInProgress = false
+        }
+    }
+
+    private suspend fun solveLocalHarnessQuestion(
+        webView: WebView,
+        snap: KahootDomSnapshot
+    ): cz.korectasistent.app.model.QuizAiDecision {
+        val raw = evalJs(webView, KahootDomScripts.READ_LOCAL_HARNESS_KEY_JS)
+        val decoded = raw?.let { decodeJsStringResult(it) }
+        val correct = mutableListOf<Int>()
+        var typed: String? = null
+        var optCount = snap.options.size
+        if (!decoded.isNullOrBlank() && decoded != "null") {
+            runCatching {
+                val obj = JSONObject(decoded)
+                obj.optJSONArray("correctIndices")?.let { arr ->
+                    for (i in 0 until arr.length()) correct.add(arr.optInt(i))
+                }
+                typed = obj.optString("typedAnswer", "").takeIf { it.isNotBlank() && it != "null" }
+                optCount = obj.optInt("optionCount", snap.options.size)
+            }
+        }
+        if (correct.isEmpty() && snap.questionType != QuestionType.TYPE_ANSWER) correct.add(0)
+        val wrong = (0 until optCount.coerceAtLeast(2)).filter { it !in correct }
+        return cz.korectasistent.app.model.QuizAiDecision(
+            correctIndices = correct,
+            wrongIndices = wrong,
+            typedAnswer = typed,
+            typedWrongAnswer = "spatne",
+            confidence = 1.0,
+            explanation = "Lokální testovací harness (ověřuje DOM, plánovač chyb a minihry).",
+            modelUsed = "Offline Test Harness",
+            latencyMs = 45L
+        )
+    }
+
+    private fun ensureMinigameLoopRunning(
+        webView: WebView,
+        effectiveMode: KahootGameMode,
+        snap: KahootDomSnapshot
+    ) {
+        if (minigameLoopJob?.isActive == true) return
+        val cfg = _config.value
+        val activeArenaMode = when {
+            effectiveMode != KahootGameMode.AUTO && effectiveMode != KahootGameMode.CLASSIC_ASSIGNMENT -> effectiveMode
+            snap.hasBoostHoldButton -> KahootGameMode.SUBMARINE_SQUAD
+            else -> KahootGameMode.ROBOT_RUN_SAFE_ZONE
+        }
+
+        addLog(
+            "Akční minihra aktivní",
+            "Zapínám CV ovládání pro mód: ${activeArenaMode.titleCz}",
+            LogSeverity.INFO
+        )
+
+        minigameLoopJob = viewModelScope.launch {
+            var currentArenaMode = activeArenaMode
+            while (isActive && _uiState.value.isRunning && !_uiState.value.isPaused) {
+                val wv = webViewRef?.get() ?: break
+                val frameBmp = captureWebViewBitmap(wv, maxWidth = 180)
+                if (frameBmp != null) {
+                    // Jednou za 4 s ověř mód pomocí Gemini Vision, pokud je v AUTO
+                    val now = System.currentTimeMillis()
+                    if (!offlineTestAiActive && cfg.gameMode == KahootGameMode.AUTO && now - lastGeminiClassifyAt > 4500L) {
+                        lastGeminiClassifyAt = now
+                        val copyForAi = frameBmp.copy(Bitmap.Config.ARGB_8888, false)
+                        launch(Dispatchers.IO) {
+                            val key = vault.getApiKey().orEmpty()
+                            geminiClient.classifyMinigameScreen(key, copyForAi).onSuccess { classified ->
+                                if (classified != KahootGameMode.CLASSIC_ASSIGNMENT && classified != KahootGameMode.AUTO) {
+                                    currentArenaMode = classified
+                                    autoDetectedMode = classified
+                                }
+                            }
+                            copyForAi.recycle()
+                        }
+                    }
+
+                    val visionFrame = withContext(Dispatchers.Default) {
+                        visionEngine.analyzeBitmap(frameBmp, currentArenaMode)
+                    }
+                    frameBmp.recycle()
+
+                    _uiState.update {
+                        it.copy(
+                            activeMode = currentArenaMode,
+                            latestVisionFrame = visionFrame,
+                            statusBannerCz = "Minihra (${currentArenaMode.titleCz}): ${visionFrame.actionDescriptionCz}"
+                        )
+                    }
+
+                    withContext(Dispatchers.Main) {
+                        when (currentArenaMode) {
+                            KahootGameMode.SUBMARINE_SQUAD -> {
+                                touchInjector.setHoldBoost(wv, visionFrame.shouldHoldBoost, latestBoostX, latestBoostY)
+                            }
+                            KahootGameMode.TREASURE_TROVE, KahootGameMode.TALLEST_TOWER -> {
+                                val target = visionFrame.safeTarget
+                                if (visionFrame.shouldTapTarget && target != null) {
+                                    touchInjector.tapNormalized(wv, target.normX, target.normY)
+                                }
+                            }
+                            else -> {
+                                // ROBOT_RUN_SAFE_ZONE („zelené pole, aby tě to neusmažilo“) + obecné arény
+                                val target = visionFrame.safeTarget
+                                val moving = target != null && (visionFrame.steeringDx != 0f || visionFrame.steeringDy != 0f)
+                                if (target != null) {
+                                    touchInjector.steerArena(
+                                        webView = wv,
+                                        controlMode = _config.value.controlMode,
+                                        targetNormX = target.normX,
+                                        targetNormY = target.normY,
+                                        dx = visionFrame.steeringDx,
+                                        dy = visionFrame.steeringDy,
+                                        moving = moving
+                                    )
+                                    wv.evaluateJavascript(
+                                        KahootDomScripts.dispatchMovementKeysJs(visionFrame.steeringDx, visionFrame.steeringDy),
+                                        null
+                                    )
+                                } else {
+                                    touchInjector.releaseAll(wv)
+                                }
+                            }
+                        }
+                    }
+                }
+                delay(65L) // ~15 FPS pro plynulé uhýbání laserům a okamžitý přesun do zelené zóny
+            }
+        }
+    }
+
+    private fun stopMinigameLoop() {
+        minigameLoopJob?.cancel()
+        minigameLoopJob = null
+        visionEngine.resetTracking()
+        viewModelScope.launch(Dispatchers.Main) {
+            touchInjector.releaseAll(webViewRef?.get())
+        }
+        _uiState.update { it.copy(latestVisionFrame = null) }
+    }
+
+    private suspend fun inspectDom(webView: WebView): KahootDomSnapshot? {
+        val raw = evalJs(webView, KahootDomScripts.INSPECT_DOM_JS) ?: return null
+        val unquoted = decodeJsStringResult(raw) ?: return null
+        return runCatching { parseDomSnapshot(unquoted) }.getOrNull()
+    }
+
+    private fun parseDomSnapshot(jsonStr: String): KahootDomSnapshot {
+        val obj = JSONObject(jsonStr)
+        val phase = runCatching { KahootPagePhase.valueOf(obj.optString("phase", "UNKNOWN")) }
+            .getOrDefault(KahootPagePhase.UNKNOWN)
+        val modeHint = runCatching { KahootGameMode.valueOf(obj.optString("detectedModeHint", "AUTO")) }
+            .getOrDefault(KahootGameMode.AUTO)
+        val qType = runCatching { QuestionType.valueOf(obj.optString("questionType", "QUIZ")) }
+            .getOrDefault(QuestionType.QUIZ)
+        val fb = runCatching { FeedbackOutcome.valueOf(obj.optString("feedbackResult", "UNKNOWN")) }
+            .getOrDefault(FeedbackOutcome.UNKNOWN)
+
+        val optionsList = mutableListOf<KahootOptionDom>()
+        obj.optJSONArray("options")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                optionsList.add(
+                    KahootOptionDom(
+                        index = o.optInt("index", i),
+                        text = o.optString("text", ""),
+                        shape = o.optString("shape", "OPTION_$i"),
+                        left = o.optDouble("left", 0.0).toFloat(),
+                        top = o.optDouble("top", 0.0).toFloat(),
+                        width = o.optDouble("width", 0.0).toFloat(),
+                        height = o.optDouble("height", 0.0).toFloat()
+                    )
+                )
+            }
+        }
+
+        val actionTexts = mutableListOf<String>()
+        obj.optJSONArray("actionButtonTexts")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                actionTexts.add(arr.optString(i, ""))
+            }
+        }
+
+        val qIdx = if (obj.isNull("questionIndex")) null else obj.optInt("questionIndex", -1).takeIf { it > 0 }
+        val totalQ = if (obj.isNull("totalQuestions")) null else obj.optInt("totalQuestions", -1).takeIf { it > 0 }
+
+        val boostX = if (obj.isNull("boostButtonX")) null else obj.optDouble("boostButtonX").toFloat()
+        val boostY = if (obj.isNull("boostButtonY")) null else obj.optDouble("boostButtonY").toFloat()
+
+        return KahootDomSnapshot(
+            url = obj.optString("url", ""),
+            phase = phase,
+            detectedModeHint = modeHint,
+            questionType = qType,
+            questionText = obj.optString("questionText", ""),
+            questionIndex = qIdx,
+            totalQuestions = totalQ,
+            options = optionsList,
+            hasMedia = obj.optBoolean("hasMedia", false),
+            hasSubmitButton = obj.optBoolean("hasSubmitButton", false),
+            feedbackResult = fb,
+            hasNextButton = obj.optBoolean("hasNextButton", false),
+            hasCanvas = obj.optBoolean("hasCanvas", false),
+            hasBoostHoldButton = obj.optBoolean("hasBoostHoldButton", false),
+            boostButtonX = boostX,
+            boostButtonY = boostY,
+            actionButtonTexts = actionTexts,
+            pageTextSnippet = obj.optString("pageTextSnippet", "")
+        )
+    }
+
+    private suspend fun evalJs(webView: WebView, script: String): String? = withContext(Dispatchers.Main) {
+        suspendCancellableCoroutine { cont ->
+            try {
+                webView.evaluateJavascript(script) { value ->
+                    if (cont.isActive) cont.resume(value)
+                }
+            } catch (_: Exception) {
+                if (cont.isActive) cont.resume(null)
+            }
+        }
+    }
+
+    /**
+     * Zachytí reálný GPU obsah WebView (včetně hardwarově akcelerovaného HTML5 <canvas> / WebGL)
+     * přes Android PixelCopy API (API 26+), se zálohou na webView.draw(canvas).
+     */
+    private suspend fun captureWebViewBitmap(webView: WebView, maxWidth: Int): Bitmap? =
+        withContext(Dispatchers.Main) {
+            val w = webView.width
+            val h = webView.height
+            if (w <= 8 || h <= 8) return@withContext null
+            val scale = (maxWidth.toFloat() / w.toFloat()).coerceAtMost(1f)
+            val bw = (w * scale).toInt().coerceAtLeast(16)
+            val bh = (h * scale).toInt().coerceAtLeast(16)
+
+            val activity = findActivity(webView.context)
+            val window = activity?.window
+            if (window != null && webView.isAttachedToWindow) {
+                val loc = IntArray(2)
+                webView.getLocationInWindow(loc)
+                val rect = Rect(loc[0], loc[1], loc[0] + w, loc[1] + h)
+                if (rect.width() > 8 && rect.height() > 8) {
+                    val pixelCopied = requestPixelCopy(window, rect, bw, bh)
+                    if (pixelCopied != null) return@withContext pixelCopied
+                }
+            }
+
+            try {
+                val bmp = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
+                val canvas = Canvas(bmp)
+                canvas.scale(scale, scale)
+                webView.draw(canvas)
+                bmp
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+    private suspend fun requestPixelCopy(
+        window: android.view.Window,
+        srcRect: Rect,
+        targetW: Int,
+        targetH: Int
+    ): Bitmap? = suspendCancellableCoroutine { cont ->
+        val bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+        try {
+            PixelCopy.request(
+                window,
+                srcRect,
+                bmp,
+                { result ->
+                    if (cont.isActive) {
+                        if (result == PixelCopy.SUCCESS) {
+                            cont.resume(bmp)
+                        } else {
+                            bmp.recycle()
+                            cont.resume(null)
+                        }
+                    } else {
+                        bmp.recycle()
+                    }
+                },
+                Handler(Looper.getMainLooper())
+            )
+        } catch (_: Exception) {
+            bmp.recycle()
+            if (cont.isActive) cont.resume(null)
+        }
+    }
+
+    private fun findActivity(context: android.content.Context): Activity? {
+        var ctx = context
+        while (ctx is ContextWrapper) {
+            if (ctx is Activity) return ctx
+            ctx = ctx.baseContext
+        }
+        return null
+    }
+
+    private fun decodeJsStringResult(raw: String): String? {
+        if (raw == "null" || raw == "undefined" || raw.isBlank()) return null
+        return runCatching {
+            if (raw.startsWith("\"") && raw.endsWith("\"")) {
+                JSONObject("{\"v\":$raw}").getString("v")
+            } else {
+                raw
+            }
+        }.getOrNull()
+    }
+
+    private fun updateBanner(text: String) {
+        _uiState.update { it.copy(statusBannerCz = text) }
+    }
+
+    private fun addLog(title: String, detail: String, severity: LogSeverity) {
+        val time = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+        val entry = BotLogEntry(
+            id = logIdCounter++,
+            timestampLabel = time,
+            title = title,
+            detail = detail,
+            severity = severity
+        )
+        _uiState.update { state ->
+            state.copy(logs = (listOf(entry) + state.logs).take(80))
+        }
+    }
+
+    private fun pulseHaptic(positive: Boolean) {
+        runCatching {
+            val app = getApplication<Application>()
+            val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                app.getSystemService(VibratorManager::class.java)?.defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                app.getSystemService(Vibrator::class.java)
+            }
+            if (vibrator?.hasVibrator() == true) {
+                val duration = if (positive) 35L else 110L
+                vibrator.vibrate(VibrationEffect.createOneShot(duration, VibrationEffect.DEFAULT_AMPLITUDE))
+            }
+        }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        domLoopJob?.cancel()
+        minigameLoopJob?.cancel()
+        touchInjector.releaseAll(webViewRef?.get())
+    }
+}
