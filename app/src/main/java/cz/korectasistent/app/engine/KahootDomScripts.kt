@@ -232,17 +232,30 @@ object KahootDomScripts {
                     boostButtonY = (br.top + br.height * 0.5) / vh;
                 }
 
-                // Feedback outcome detection (only visible!)
+                // Feedback outcome detection (multilingual: EN/CZ/SK/DE + background color check!)
                 let feedbackResult = 'UNKNOWN';
                 const correctEl = Array.from(document.querySelectorAll('[data-functional-selector="correct-answer-result"], [data-functional-selector*="correct"]')).find(isVisible);
                 const incorrectEl = Array.from(document.querySelectorAll('[data-functional-selector="incorrect-answer-result"], [data-functional-selector*="incorrect"]')).find(isVisible);
-                if (correctEl || /\b(correct|správně|brilliant|awesome|great job)\b/i.test(lowerBody.slice(0, 220))) {
-                    if (!/\b(incorrect|nesprávně|špatně|wrong)\b/i.test(lowerBody.slice(0, 220))) {
-                        feedbackResult = 'CORRECT';
-                    }
-                }
-                if (incorrectEl || /\b(incorrect|nesprávně|špatně|wrong|time's up|čas vypršel|almost|better luck)\b/i.test(lowerBody.slice(0, 220))) {
+                const headText = lowerBody.slice(0, 260);
+                const hasWrongWord = /\b(incorrect|nesprávně|nesprávne|špatně|falsch|leider|wrong|time'?s up|zeit abgelaufen|čas vypršel|almost|better luck|daneben)\b/i.test(headText);
+                const hasCorrectWord = /\b(correct|správně|správne|richtig|genau|gut gemacht|brilliant|awesome|great job|answer streak|serie|\+\s*\d{2,4})\b/i.test(headText);
+
+                if (incorrectEl || hasWrongWord) {
                     feedbackResult = 'WRONG';
+                } else if (correctEl || hasCorrectWord) {
+                    feedbackResult = 'CORRECT';
+                } else if (options.length === 0 && !hasCanvas) {
+                    // Záložní detekce celoobrazovkového zeleného / červeného pozadí zpětné vazby
+                    const bgCheckNodes = [document.body, document.querySelector('main'), document.querySelector('#root > div')].filter(Boolean);
+                    for (const node of bgCheckNodes) {
+                        const bg = window.getComputedStyle(node).backgroundColor || '';
+                        const m = bg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+                        if (m) {
+                            const r = parseInt(m[1], 10), g = parseInt(m[2], 10), b = parseInt(m[3], 10);
+                            if (g > 120 && g > r + 45 && g > b + 35) { feedbackResult = 'CORRECT'; break; }
+                            if (r > 165 && r > g + 75 && r > b + 45) { feedbackResult = 'WRONG'; break; }
+                        }
+                    }
                 }
 
                 // Mode hint detection

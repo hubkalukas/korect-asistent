@@ -29,13 +29,14 @@ class GeminiQuizClient {
     suspend fun solveQuestion(
         apiKey: String,
         snapshot: KahootDomSnapshot,
-        screenshot: Bitmap?
+        screenshot: Bitmap?,
+        eliminatedWrongLabels: List<String> = emptyList()
     ): Result<QuizAiDecision> = withContext(Dispatchers.IO) {
         if (apiKey.isBlank()) {
             return@withContext Result.failure(IllegalStateException("Chybí Gemini API klíč. Zadej jej v Nastavení."))
         }
 
-        val prompt = buildQuizPrompt(snapshot)
+        val prompt = buildQuizPrompt(snapshot, eliminatedWrongLabels)
         val parts = JSONArray().apply {
             put(JSONObject().put("text", prompt))
             if (screenshot != null) {
@@ -169,11 +170,17 @@ class GeminiQuizClient {
         Result.failure(RuntimeException("Test selhal: $lastError"))
     }
 
-    private fun buildQuizPrompt(snapshot: KahootDomSnapshot): String {
+    private fun buildQuizPrompt(
+        snapshot: KahootDomSnapshot,
+        eliminatedWrongLabels: List<String> = emptyList()
+    ): String {
         val sb = StringBuilder()
         sb.appendLine("Jsi nejpřesnější vícejazyčný (čeština, němčina, angličtina, slovenština) kvízový AI řešitel.")
         sb.appendLine("DŮLEŽITÉ: Pokud je přiložen snímek obrazovky, přečti otázku i VŠECHNY barevné možnosti (červený ▲ [0], modrý ◆ [1], žlutý ● [2], zelený ■ [3]) primárně ze snímku obrazovky a porovnej je s textem níže.")
         sb.appendLine("Pozor na zápory (NENÍ / NEPATŘÍ / NOT / NICHT / KEIN) a u cizích jazyků si otázku i každou ze 4 možností pečlivě přelož a ověř, než zvolíš index!")
+        if (eliminatedWrongLabels.isNotEmpty()) {
+            sb.appendLine("KRITICKÉ UČENÍ Z PŘEDCHOZÍ CHYBY: Z minulého kola PROKAZATELNĚ VÍME, že tyto odpovědi jsou ŠPATNĚ — NIKDY je nevybírej jako správné: ${eliminatedWrongLabels.joinToString(", ")}")
+        }
         sb.appendLine("Typ otázky: ${snapshot.questionType.name}")
         if (snapshot.questionText.isNotBlank()) {
             sb.appendLine("Text otázky z DOMu: ${snapshot.questionText}")

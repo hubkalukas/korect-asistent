@@ -26,6 +26,7 @@ class AccuracyPlanner(
 
     private var actualCorrect: Int = 0
     private var actualWrong: Int = 0
+    private var answeredCount: Int = 0
     private var currentQuestionNumber: Int = 0
 
     fun reset(targetPercent: Int, fallbackTotalQuestions: Int? = null) {
@@ -34,7 +35,17 @@ class AccuracyPlanner(
         this.fallbackTotalQuestions = fallbackTotalQuestions?.takeIf { it > 0 }
         this.actualCorrect = 0
         this.actualWrong = 0
+        this.answeredCount = 0
         this.currentQuestionNumber = 0
+    }
+
+    /**
+     * Okamžitě posune počitadlo zodpovězených otázek, aby horní HUD vždy ukazoval živý stav
+     * i v módech (např. Robot Run), které v DOMu neukazují text „1 of 10“.
+     */
+    fun markQuestionAnswered() {
+        answeredCount++
+        currentQuestionNumber = max(currentQuestionNumber, answeredCount)
     }
 
     fun updateTargetPercent(percent: Int) {

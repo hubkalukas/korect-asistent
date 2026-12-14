@@ -5,6 +5,7 @@ import cz.korectasistent.app.model.KahootGameMode
 import cz.korectasistent.app.model.MinigamePoint
 import cz.korectasistent.app.model.MinigameVisionFrame
 import cz.korectasistent.app.model.MinigameZoneBox
+import java.util.ArrayDeque
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
@@ -13,9 +14,13 @@ import kotlin.math.min
 /**
  * Rychlý počítačově-vizuální (CV) engine v čistém Kotlinu pro akční Kahoot minihry (15–30 FPS):
  * - ROBOT_RUN_SAFE_ZONE („zelené pole, aby tě to neusmažilo“):
- *   V HSV prostoru oddělí zelenou bezpečnou zónu od červených/oranžových laserů a nebezpečných polí,
- *   vybere bezpečný vnitřní střed (s vyhlazením okolí, aby hráč nestál na kraji u laseru)
- *   a vypočítá směrový vektor (dx, dy) + cílový bod (safeX, safeY).
+ *   1) Přísný filtr skutečné zelené zóny: vyžaduje čistou zelenou plochu (>= 4 souvislé buňky)
+ *      bez barevného šumu překážek (dárky/bedny s červenými, fialovými a oranžovými mašlemi
+ *      ani malé zelené kontrolky u stropu se NIKDY nespletou se zeleným polem!).
+ *   2) Když zelené pole zatím nesvítí, detekuje překážky (dárky/bedny) a nebezpečí (lasery,
+ *      blesky) a vede hráče jen po volné bezpečné podlaze mimo překážky.
+ *   3) Učí se ze zaseknutí: pokud se hráč k cíli delší dobu nepohne, dočasně oblast označí
+ *      jako zablokovanou překážku a obejde ji.
  * - TREASURE_TROVE: detekuje zlaté/světlé poklady mimo červené/tmavé pasti.
  * - TALLEST_TOWER: sleduje pohybující se blok v horní třetině a tapne v ose věže.
  * - SUBMARINE_SQUAD: detekuje akční boost tlačítko pro dlouhé podržení.
@@ -25,9 +30,37 @@ class MinigameVisionEngine {
     private var smoothedTargetX: Float? = null
     private var smoothedTargetY: Float? = null
 
+    // Krátkodobá paměť zaseknutí (učení z chyb v minihře)
+    private var lastPlayerX: Float? = null
+    private var lastPlayerY: Float? = null
+    private var stuckTicks: Int = 0
+    private val blockedRegions = mutableListOf<BlockedRegion>()
+
+    // Klidný průzkumný režim (Explore Patrol) bez cukání a šílení
+    private var framesWithoutGreenZone: Int = 0
+    private var patrolHeadingIndex: Int = -1 // 0=L, 1=U, 2=R, 3=D
+    private var patrolHeadingHoldFrames: Int = 0
+    private var turnCooldownFrames: Int = 0
+    private var edgePointerConfirmFrames: Int = 0
+    private var lastEdgeDirX: Float = 0f
+    private var lastEdgeDirY: Float = 0f
+
+    private data class BlockedRegion(val normX: Float, val normY: Float, var ttlFrames: Int)
+
     fun resetTracking() {
         smoothedTargetX = null
         smoothedTargetY = null
+        lastPlayerX = null
+        lastPlayerY = null
+        stuckTicks = 0
+        blockedRegions.clear()
+        framesWithoutGreenZone = 0
+        patrolHeadingIndex = -1
+        patrolHeadingHoldFrames = 0
+        turnCooldownFrames = 0
+        edgePointerConfirmFrames = 0
+        lastEdgeDirX = 0f
+        lastEdgeDirY = 0f
     }
 
     fun analyzeBitmap(bitmap: Bitmap, mode: KahootGameMode): MinigameVisionFrame {
@@ -38,10 +71,6 @@ class MinigameVisionEngine {
         return analyzePixels(pixels, w, h, mode)
     }
 
-    /**
-     * Čistě algoritmická analýza nad ARGB poli — díky tomu běží < 3 ms na snímek
-     * a lze ji plně ověřit v JUnit testech bez Android emulátoru.
-     */
     fun analyzePixels(
         pixels: IntArray,
         width: Int,
@@ -51,6 +80,14 @@ class MinigameVisionEngine {
         val startNs = System.nanoTime()
         if (width <= 4 || height <= 4 || pixels.size < width * height) {
             return MinigameVisionFrame(activeMode = mode, actionDescriptionCz = "Neplatný snímek")
+        }
+
+        // Odpočítej TTL dočasně zablokovaných překážek
+        val it = blockedRegions.iterator()
+        while (it.hasNext()) {
+            val r = it.next()
+            r.ttlFrames--
+            if (r.ttlFrames <= 0) it.remove()
         }
 
         val frame = when (mode) {
@@ -73,13 +110,14 @@ class MinigameVisionEngine {
         val cols = 18
         val rows = 28
 
-        // Ořízneme horní a spodní lištu HUDu (10 % nahoře, 10 % dole)
-        val yStart = (height * 0.10f).toInt()
-        val yEnd = (height * 0.90f).toInt().coerceAtLeast(yStart + 1)
+        val yStart = (height * 0.12f).toInt()
+        val yEnd = (height * 0.89f).toInt().coerceAtLeast(yStart + 1)
         val arenaH = (yEnd - yStart).coerceAtLeast(1)
 
         val greenRatio = FloatArray(cols * rows)
         val dangerRatio = FloatArray(cols * rows)
+        val obstacleClutterRatio = FloatArray(cols * rows)
+        val openFloorRatio = FloatArray(cols * rows)
         val playerRatio = FloatArray(cols * rows)
 
         var totalSamples = 0
@@ -96,6 +134,8 @@ class MinigameVisionEngine {
                 var cellTotal = 0
                 var cellGreen = 0
                 var cellDanger = 0
+                var cellClutter = 0
+                var cellOpenFloor = 0
                 var cellPlayer = 0
 
                 val stepY = max(1, (py1 - py0) / 4)
@@ -115,19 +155,29 @@ class MinigameVisionEngine {
                         cellTotal++
                         totalSamples++
 
-                        // Zelená bezpečná zóna (smaragdová / limetková / neonově zelená)
-                        if (hue in 82f..162f && sat >= 0.32f && value >= 0.28f) {
+                        // 1. Zelená bezpečná zóna (čistá zelená dlaždice od limetkové po smaragdovou #10B981)
+                        if (hue in 82f..165f && sat >= 0.34f && value >= 0.28f) {
                             cellGreen++
                             totalGreen++
                         }
-                        // Nebezpečná červená / laserová / lávová / oranžová zóna
-                        else if ((hue <= 24f || hue >= 336f) && sat >= 0.48f && value >= 0.42f) {
+                        // 2. Červený laser / láva NEBO bělavý elektrický blesk (nízká saturace, vysoký jas)
+                        else if (((hue <= 20f || hue >= 340f) && sat >= 0.52f && value >= 0.45f) ||
+                            (hue in 175f..210f && sat in 0.10f..0.50f && value >= 0.92f)
+                        ) {
                             cellDanger++
                             totalDanger++
                         }
-                        // Jasně azurový / modrobílý indikátor hráče (avatar marker)
-                        else if (hue in 185f..225f && sat >= 0.45f && value >= 0.60f) {
+                        // 3. Sytě azurový indikátor hráče (v testovací aréně)
+                        else if (hue in 185f..215f && sat >= 0.55f && value >= 0.60f) {
                             cellPlayer++
+                        }
+                        // 4. Barevné překážky (vánoční dárky, bedny, fialové/oranžové/modré balíčky)
+                        else if (sat >= 0.42f && value >= 0.32f) {
+                            cellClutter++
+                        }
+                        // 5. Rovnoměrná neutrální / šedofialová pochozí podlaha
+                        else if (sat < 0.34f && value in 0.28f..0.82f) {
+                            cellOpenFloor++
                         }
 
                         x += stepX
@@ -139,29 +189,29 @@ class MinigameVisionEngine {
                 if (cellTotal > 0) {
                     greenRatio[idx] = cellGreen.toFloat() / cellTotal
                     dangerRatio[idx] = cellDanger.toFloat() / cellTotal
+                    obstacleClutterRatio[idx] = cellClutter.toFloat() / cellTotal
+                    openFloorRatio[idx] = cellOpenFloor.toFloat() / cellTotal
                     playerRatio[idx] = cellPlayer.toFloat() / cellTotal
                 }
             }
         }
 
-        // Vyhlazené skóre bezpečnosti (3x3 okolí) — preferuje VNITŘEK zeleného pole daleko od laseru!
-        var bestScore = 0.08f
-        var bestCol = -1
-        var bestRow = -1
-
+        // Označ nebezpečné zóny (lasery/blesky) a překážky (dárky)
         val dangerBoxes = mutableListOf<MinigameZoneBox>()
-
         var playerWeightSum = 0f
         var playerWeightedX = 0f
         var playerWeightedY = 0f
 
+        // Validní čistě zelené buňky (MUSÍ mít hodně zelené a MÁLO barevných mašlí/dárků!)
+        val isCleanGreenCell = BooleanArray(cols * rows)
+
         for (r in 0 until rows) {
             for (c in 0 until cols) {
                 val idx = r * cols + c
-                val normCenterX = (c + 0.5f) / cols
-                val normCenterY = (yStart + ((r + 0.5f) / rows) * arenaH) / height
+                val normCx = (c + 0.5f) / cols
+                val normCy = (yStart + ((r + 0.5f) / rows) * arenaH) / height
 
-                if (dangerRatio[idx] >= 0.35f) {
+                if (dangerRatio[idx] >= 0.28f) {
                     dangerBoxes.add(
                         MinigameZoneBox(
                             left = c.toFloat() / cols,
@@ -176,36 +226,14 @@ class MinigameVisionEngine {
                 if (playerRatio[idx] >= 0.22f) {
                     val wgt = playerRatio[idx]
                     playerWeightSum += wgt
-                    playerWeightedX += normCenterX * wgt
-                    playerWeightedY += normCenterY * wgt
+                    playerWeightedX += normCx * wgt
+                    playerWeightedY += normCy * wgt
                 }
 
-                val centerGreen = greenRatio[idx]
-                if (centerGreen < 0.15f) continue
-
-                var neighborGreenSum = 0f
-                var neighborDangerSum = 0f
-                var neighborCount = 0
-                for (dr in -1..1) {
-                    val nr = r + dr
-                    if (nr !in 0 until rows) continue
-                    for (dc in -1..1) {
-                        val nc = c + dc
-                        if (nc !in 0 until cols) continue
-                        val nIdx = nr * cols + nc
-                        neighborGreenSum += greenRatio[nIdx]
-                        neighborDangerSum += dangerRatio[nIdx]
-                        neighborCount++
-                    }
-                }
-
-                val avgGreen = neighborGreenSum / max(1, neighborCount)
-                val avgDanger = neighborDangerSum / max(1, neighborCount)
-                val score = (centerGreen * 1.4f) + (avgGreen * 2.2f) - (avgDanger * 4.5f)
-                if (score > bestScore) {
-                    bestScore = score
-                    bestCol = c
-                    bestRow = r
+                // Přísný filtr proti vánočním dárkům a malým kontrolkám!
+                val blocked = isPointInBlockedRegion(normCx, normCy)
+                if (!blocked && greenRatio[idx] >= 0.36f && obstacleClutterRatio[idx] < 0.22f && dangerRatio[idx] < 0.14f) {
+                    isCleanGreenCell[idx] = true
                 }
             }
         }
@@ -216,110 +244,372 @@ class MinigameVisionEngine {
         val playerPos = if (playerWeightSum > 0.25f) {
             MinigamePoint(
                 normX = (playerWeightedX / playerWeightSum).coerceIn(0.05f, 0.95f),
-                normY = (playerWeightedY / playerWeightSum).coerceIn(0.12f, 0.88f)
+                normY = (playerWeightedY / playerWeightSum).coerceIn(0.14f, 0.86f)
             )
         } else {
-            // Výchozí střed pohledu hráče v top-down mobilní aréně
-            MinigamePoint(0.50f, 0.56f)
+            MinigamePoint(0.50f, 0.52f)
         }
 
-        if (bestCol < 0 || bestRow < 0) {
-            // Pokud zrovna není vidět zelené pole, ale je tu laser, uhýbej od těžiště nebezpečí!
-            if (dangerBoxes.isNotEmpty()) {
-                val dangerCx = dangerBoxes.map { (it.left + it.right) * 0.5f }.average().toFloat()
-                val dangerCy = dangerBoxes.map { (it.top + it.bottom) * 0.5f }.average().toFloat()
-                val escapeX = (1f - dangerCx).coerceIn(0.18f, 0.82f)
-                val escapeY = (1f - dangerCy).coerceIn(0.22f, 0.78f)
-                val (dx, dy) = normalizeVector(escapeX - playerPos.normX, escapeY - playerPos.normY)
-                return MinigameVisionFrame(
-                    activeMode = mode,
-                    safeTarget = MinigamePoint(escapeX, escapeY),
-                    playerPosition = playerPos,
-                    dangerZones = dangerBoxes.take(36),
-                    safeZoneConfidence = 0.45f,
-                    greenCoveragePercent = greenPct,
-                    dangerCoveragePercent = dangerPct,
-                    actionDescriptionCz = "Laser detekován! Uhýbám mimo nebezpečnou zónu ${arrowLabel(dx, dy)}",
-                    steeringDx = dx,
-                    steeringDy = dy,
-                    shouldTapTarget = true
-                )
+        // Sleduj, zda se hráč nezasekl o překážku
+        updateStuckMemory(playerPos)
+
+        // Najdi největší souvislý klastr skutečných zelených dlaždic (BFS) — min. 4 buňky!
+        val visited = BooleanArray(cols * rows)
+        var bestClusterCells: List<Int> = emptyList()
+        var bestClusterScore = 0f
+
+        for (r in 0 until rows) {
+            for (c in 0 until cols) {
+                val startIdx = r * cols + c
+                if (!isCleanGreenCell[startIdx] || visited[startIdx]) continue
+
+                val queue = ArrayDeque<Int>()
+                val cluster = mutableListOf<Int>()
+                queue.add(startIdx)
+                visited[startIdx] = true
+
+                var scoreSum = 0f
+                while (queue.isNotEmpty()) {
+                    val curr = queue.removeFirst()
+                    cluster.add(curr)
+                    val cr = curr / cols
+                    val cc = curr % cols
+                    scoreSum += greenRatio[curr] * 2.0f - dangerRatio[curr] * 4.0f - obstacleClutterRatio[curr] * 2.5f
+
+                    val dirs = intArrayOf(-1, 0, 1, 0, 0, -1, 0, 1)
+                    var di = 0
+                    while (di < dirs.size) {
+                        val nr = cr + dirs[di]
+                        val nc = cc + dirs[di + 1]
+                        di += 2
+                        if (nr in 0 until rows && nc in 0 until cols) {
+                            val nIdx = nr * cols + nc
+                            if (isCleanGreenCell[nIdx] && !visited[nIdx]) {
+                                visited[nIdx] = true
+                                queue.add(nIdx)
+                            }
+                        }
+                    }
+                }
+
+                // Skutečné zelené pole má alespoň 4 souvislé buňky (ne 1 zelený dárek nebo malou kontrolku!)
+                if (cluster.size >= 4 && scoreSum > bestClusterScore) {
+                    bestClusterScore = scoreSum
+                    bestClusterCells = cluster
+                }
+            }
+        }
+
+        if (bestClusterCells.isNotEmpty()) {
+            framesWithoutGreenZone = 0
+            patrolHeadingIndex = -1
+            patrolHeadingHoldFrames = 0
+            edgePointerConfirmFrames = 0
+            var wx = 0f
+            var wy = 0f
+            var wSum = 0f
+            for (idx in bestClusterCells) {
+                val r = idx / cols
+                val c = idx % cols
+                // Preferuj buňky uvnitř klastru (s více zelenými sousedy = daleko od okraje a laserů)
+                var greenNeighbors = 0
+                for (dr in -1..1) {
+                    val nr = r + dr
+                    if (nr !in 0 until rows) continue
+                    for (dc in -1..1) {
+                        val nc = c + dc
+                        if (nc !in 0 until cols) continue
+                        if (isCleanGreenCell[nr * cols + nc]) greenNeighbors++
+                    }
+                }
+                val weight = greenRatio[idx] * (1f + greenNeighbors * 0.45f)
+                val cx = (c + 0.5f) / cols
+                val cy = (yStart + ((r + 0.5f) / rows) * arenaH) / height
+                wx += cx * weight
+                wy += cy * weight
+                wSum += weight
+            }
+
+            val rawTargetX = if (wSum > 0f) wx / wSum else 0.5f
+            val rawTargetY = if (wSum > 0f) wy / wSum else 0.5f
+
+            val alpha = 0.52f
+            val finalX = smoothedTargetX?.let { it * (1f - alpha) + rawTargetX * alpha } ?: rawTargetX
+            val finalY = smoothedTargetY?.let { it * (1f - alpha) + rawTargetY * alpha } ?: rawTargetY
+            smoothedTargetX = finalX
+            smoothedTargetY = finalY
+
+            val dist = hypot(finalX - playerPos.normX, finalY - playerPos.normY)
+            val (dx, dy) = if (dist > 0.04f) {
+                normalizeVector(finalX - playerPos.normX, finalY - playerPos.normY)
+            } else {
+                0f to 0f
             }
 
             return MinigameVisionFrame(
                 activeMode = mode,
+                safeTarget = MinigamePoint(finalX.coerceIn(0.06f, 0.94f), finalY.coerceIn(0.14f, 0.86f)),
+                playerPosition = playerPos,
+                dangerZones = dangerBoxes.take(36),
+                safeZoneConfidence = (bestClusterCells.size / 14f).coerceIn(0.4f, 1.0f),
+                greenCoveragePercent = greenPct,
+                dangerCoveragePercent = dangerPct,
+                actionDescriptionCz = if (dist <= 0.05f) {
+                    "V bezpečí uvnitř zeleného pole ✓"
+                } else {
+                    "Zelené pole (${bestClusterCells.size} buněk) • Přesun ${arrowLabel(dx, dy)}"
+                },
+                steeringDx = dx,
+                steeringDy = dy,
+                shouldTapTarget = dist > 0.04f
+            )
+        }
+
+        // --- ŽÁDNÉ SKUTEČNÉ ZELENÉ POLE ZATÍM NESVÍTÍ ---
+        // 1) Nejdřív ověř okraje obrazovky (zda hra neukazuje zelenou šipku směru mimo záběr).
+        // 2) Pokud ne, spusť KLIDNÝ průzkum volných chodeb (Explore Patrol) bez cukání a bez chození do dárků!
+        smoothedTargetX = null
+        smoothedTargetY = null
+        framesWithoutGreenZone++
+        if (turnCooldownFrames > 0) turnCooldownFrames--
+
+        val edgePointer = detectEdgeGreenPointer(isCleanGreenCell, cols, rows, yStart, arenaH, height)
+        if (edgePointer != null) {
+            val (edx, edy) = normalizeVector(edgePointer.normX - playerPos.normX, edgePointer.normY - playerPos.normY)
+            if (hypot(edx - lastEdgeDirX, edy - lastEdgeDirY) < 0.6f) {
+                edgePointerConfirmFrames++
+            } else {
+                edgePointerConfirmFrames = 1
+                lastEdgeDirX = edx
+                lastEdgeDirY = edy
+            }
+            if (edgePointerConfirmFrames >= 2) {
+                val targetX = (playerPos.normX + edx * 0.28f).coerceIn(0.10f, 0.90f)
+                val targetY = (playerPos.normY + edy * 0.28f).coerceIn(0.18f, 0.84f)
+                return MinigameVisionFrame(
+                    activeMode = mode,
+                    safeTarget = MinigamePoint(targetX, targetY),
+                    playerPosition = playerPos,
+                    dangerZones = dangerBoxes.take(36),
+                    safeZoneConfidence = 0.55f,
+                    greenCoveragePercent = greenPct,
+                    dangerCoveragePercent = dangerPct,
+                    actionDescriptionCz = "Zelený ukazatel na okraji → jdu ${arrowLabel(edx, edy)}",
+                    steeringDx = edx,
+                    steeringDy = edy,
+                    shouldTapTarget = true
+                )
+            }
+        } else {
+            edgePointerConfirmFrames = 0
+        }
+
+        val playerCellC = (playerPos.normX * cols).toInt().coerceIn(1, cols - 2)
+        val playerCellR = (((playerPos.normY * height) - yStart) / arenaH * rows).toInt().coerceIn(2, rows - 2)
+
+        // Okamžitý úhyb jen při skutečném čistém laseru/blesku těsně u hráče (ne u barevných dárků!)
+        var immediateDangerNear = false
+        for (dr in -2..2) {
+            val nr = playerCellR + dr
+            if (nr !in 0 until rows) continue
+            for (dc in -2..2) {
+                val nc = playerCellC + dc
+                if (nc !in 0 until cols) continue
+                val nIdx = nr * cols + nc
+                if (dangerRatio[nIdx] >= 0.38f && obstacleClutterRatio[nIdx] < 0.25f) {
+                    immediateDangerNear = true
+                }
+            }
+        }
+
+        // Klidná rozběhová pauza (10 snímků ≈ 0,65 s), aby se při přechodu mezi fázemi zbytečně necukalo
+        if (!immediateDangerNear && framesWithoutGreenZone < 10) {
+            return MinigameVisionFrame(
+                activeMode = mode,
                 safeTarget = null,
                 playerPosition = playerPos,
-                dangerZones = emptyList(),
+                dangerZones = dangerBoxes.take(36),
                 safeZoneConfidence = 0f,
                 greenCoveragePercent = greenPct,
                 dangerCoveragePercent = dangerPct,
-                actionDescriptionCz = "Hledám zelené bezpečné pole…",
+                actionDescriptionCz = "Rozhlížím se po zelené zóně…",
                 steeringDx = 0f,
                 steeringDy = 0f
             )
         }
 
-        // Spočítej vážené těžiště kolem nejlepší buňky (3x3 zelený klastr)
-        var wx = 0f
-        var wy = 0f
-        var wSum = 0f
-        for (dr in -2..2) {
-            val nr = bestRow + dr
-            if (nr !in 0 until rows) continue
-            for (dc in -2..2) {
-                val nc = bestCol + dc
-                if (nc !in 0 until cols) continue
-                val nIdx = nr * cols + nc
-                val g = greenRatio[nIdx]
-                val d = dangerRatio[nIdx]
-                if (g >= 0.18f && d < 0.15f) {
-                    val cx = (nc + 0.5f) / cols
-                    val cy = (yStart + ((nr + 0.5f) / rows) * arenaH) / height
-                    wx += cx * g
-                    wy += cy * g
-                    wSum += g
+        // Vyhodnoť 4 klidné směry (0=vlevo, 1=nahoru, 2=vpravo, 3=dolů) podle volné podlahy bez dárků a blesků
+        val dirX = intArrayOf(-1, 0, 1, 0)
+        val dirY = intArrayOf(0, -1, 0, 1)
+        val corridorOpenness = FloatArray(4)
+        for (d in 0 until 4) {
+            corridorOpenness[d] = measureCorridorOpenness(
+                startC = playerCellC,
+                startR = playerCellR,
+                stepC = dirX[d],
+                stepR = dirY[d],
+                cols = cols,
+                rows = rows,
+                openFloorRatio = openFloorRatio,
+                obstacleClutterRatio = obstacleClutterRatio,
+                dangerRatio = dangerRatio
+            )
+        }
+
+        val currentAheadBlocked = patrolHeadingIndex in 0..3 && corridorOpenness[patrolHeadingIndex] < 1.8f
+        val shouldSwitchHeading = patrolHeadingIndex !in 0..3 ||
+            (currentAheadBlocked && turnCooldownFrames == 0) ||
+            (patrolHeadingHoldFrames >= 32 && turnCooldownFrames == 0)
+
+        if (shouldSwitchHeading) {
+            val reverseDir = if (patrolHeadingIndex in 0..3) (patrolHeadingIndex + 2) % 4 else -1
+            var bestDir = -1
+            var bestScore = 0.8f
+            for (d in 0 until 4) {
+                var s = corridorOpenness[d]
+                // Nevracej se hned o 180°, pokud není slepá ulička
+                if (d == reverseDir) s *= 0.45f
+                if (d == patrolHeadingIndex && !currentAheadBlocked) s *= 0.75f
+                if (s > bestScore) {
+                    bestScore = s
+                    bestDir = d
                 }
             }
+            if (bestDir in 0..3) {
+                patrolHeadingIndex = bestDir
+                patrolHeadingHoldFrames = 0
+                turnCooldownFrames = 9 // min. ~0,6 s než může znovu změnit směr (zabraňuje šílení!)
+            } else {
+                patrolHeadingIndex = -1
+            }
+        } else {
+            patrolHeadingHoldFrames++
         }
 
-        val rawTargetX = if (wSum > 0f) wx / wSum else (bestCol + 0.5f) / cols
-        val rawTargetY = if (wSum > 0f) wy / wSum else (yStart + ((bestRow + 0.5f) / rows) * arenaH) / height
-
-        // EMA vyhlazení cíle proti cukání kurzoru
-        val alpha = 0.48f
-        val finalX = smoothedTargetX?.let { it * (1f - alpha) + rawTargetX * alpha } ?: rawTargetX
-        val finalY = smoothedTargetY?.let { it * (1f - alpha) + rawTargetY * alpha } ?: rawTargetY
-        smoothedTargetX = finalX
-        smoothedTargetY = finalY
-
-        val dist = hypot(finalX - playerPos.normX, finalY - playerPos.normY)
-        val (dx, dy) = if (dist > 0.04f) {
-            normalizeVector(finalX - playerPos.normX, finalY - playerPos.normY)
-        } else {
-            0f to 0f
-        }
-
-        val confidence = (bestScore / 2.8f).coerceIn(0.25f, 1.0f)
-        val desc = if (dist <= 0.05f) {
-            "V bezpečí uvnitř zeleného pole ✓"
-        } else {
-            "Zelené pole nalezeno • Přesun ${arrowLabel(dx, dy)}"
+        if (patrolHeadingIndex in 0..3) {
+            val pdx = dirX[patrolHeadingIndex].toFloat()
+            val pdy = dirY[patrolHeadingIndex].toFloat()
+            val targetX = (playerPos.normX + pdx * 0.24f).coerceIn(0.10f, 0.90f)
+            val targetY = (playerPos.normY + pdy * 0.24f).coerceIn(0.24f, 0.84f)
+            return MinigameVisionFrame(
+                activeMode = mode,
+                safeTarget = MinigamePoint(targetX, targetY),
+                playerPosition = playerPos,
+                dangerZones = dangerBoxes.take(36),
+                safeZoneConfidence = 0.25f,
+                greenCoveragePercent = greenPct,
+                dangerCoveragePercent = dangerPct,
+                actionDescriptionCz = if (immediateDangerNear) {
+                    "Uhýbám nebezpečí → volná cesta ${arrowLabel(pdx, pdy)}"
+                } else {
+                    "Klidný průzkum mapy (hledám zelenou zónu) ${arrowLabel(pdx, pdy)}"
+                },
+                steeringDx = pdx,
+                steeringDy = pdy,
+                shouldTapTarget = true
+            )
         }
 
         return MinigameVisionFrame(
             activeMode = mode,
-            safeTarget = MinigamePoint(finalX.coerceIn(0.05f, 0.95f), finalY.coerceIn(0.12f, 0.88f)),
+            safeTarget = null,
             playerPosition = playerPos,
             dangerZones = dangerBoxes.take(36),
-            safeZoneConfidence = confidence,
+            safeZoneConfidence = 0f,
             greenCoveragePercent = greenPct,
             dangerCoveragePercent = dangerPct,
-            actionDescriptionCz = desc,
-            steeringDx = dx,
-            steeringDy = dy,
-            shouldTapTarget = dist > 0.04f
+            actionDescriptionCz = "Čekám na zelené pole (ignoruju dárky/překážky)",
+            steeringDx = 0f,
+            steeringDy = 0f
         )
+    }
+
+    /**
+     * Hledá na okrajích obrazovky (mimo horní stropní větráky) alespoň 2 čistě zelené buňky,
+     * které signalizují šipku/ukazatel směru k zelené zóně mimo záběr.
+     */
+    private fun detectEdgeGreenPointer(
+        isCleanGreenCell: BooleanArray,
+        cols: Int,
+        rows: Int,
+        yStart: Int,
+        arenaH: Int,
+        height: Int
+    ): MinigamePoint? {
+        var sumX = 0f
+        var sumY = 0f
+        var count = 0
+        val minRow = (rows * 0.22f).toInt() // ignoruj horní vesmírné okno / větráky u stropu
+        for (r in minRow until rows) {
+            for (c in 0 until cols) {
+                val isBorder = c <= 1 || c >= cols - 2 || r >= rows - 2 || r == minRow
+                if (!isBorder) continue
+                if (isCleanGreenCell[r * cols + c]) {
+                    sumX += (c + 0.5f) / cols
+                    sumY += (yStart + ((r + 0.5f) / rows) * arenaH) / height
+                    count++
+                }
+            }
+        }
+        if (count < 2) return null
+        return MinigamePoint(sumX / count, sumY / count)
+    }
+
+    /**
+     * Změří délku volné chodby (v buňkách) v zadaném směru bez dárků/překážek a bez laserů/blesků.
+     */
+    private fun measureCorridorOpenness(
+        startC: Int,
+        startR: Int,
+        stepC: Int,
+        stepR: Int,
+        cols: Int,
+        rows: Int,
+        openFloorRatio: FloatArray,
+        obstacleClutterRatio: FloatArray,
+        dangerRatio: FloatArray
+    ): Float {
+        var score = 0f
+        val minFloorRow = (rows * 0.26f).toInt()
+        for (step in 1..6) {
+            val nc = startC + stepC * step
+            val nr = startR + stepR * step
+            if (nc !in 1 until cols - 1 || nr !in minFloorRow until rows - 1) break
+            val idx = nr * cols + nc
+            // Jakmile narazíme na dárky (clutter) nebo blesk/laser (danger), chodba zde končí!
+            if (obstacleClutterRatio[idx] >= 0.24f || dangerRatio[idx] >= 0.16f) break
+            if (openFloorRatio[idx] < 0.35f) break
+            score += openFloorRatio[idx]
+        }
+        return score
+    }
+
+    private fun updateStuckMemory(playerPos: MinigamePoint) {
+        val prevX = lastPlayerX
+        val prevY = lastPlayerY
+        val targetX = smoothedTargetX
+        val targetY = smoothedTargetY
+        if (prevX != null && prevY != null && targetX != null && targetY != null) {
+            val moved = hypot(playerPos.normX - prevX, playerPos.normY - prevY)
+            val distToTarget = hypot(targetX - playerPos.normX, targetY - playerPos.normY)
+            if (moved < 0.012f && distToTarget > 0.10f) {
+                stuckTicks++
+                if (stuckTicks >= 18) {
+                    blockedRegions.add(BlockedRegion(targetX, targetY, ttlFrames = 45))
+                    stuckTicks = 0
+                    smoothedTargetX = null
+                    smoothedTargetY = null
+                }
+            } else {
+                stuckTicks = 0
+            }
+        }
+        lastPlayerX = playerPos.normX
+        lastPlayerY = playerPos.normY
+    }
+
+    private fun isPointInBlockedRegion(normX: Float, normY: Float): Boolean {
+        return blockedRegions.any { hypot(it.normX - normX, it.normY - normY) < 0.12f }
     }
 
     private fun analyzeTreasureTrove(
@@ -355,7 +645,6 @@ class MinigameVisionEngine {
                     while (x < px1) {
                         val hsv = rgbToHsvFast(pixels[rowOffset + x])
                         total++
-                        // Zlaté mince / truhly / drahokamy (žluto-zlatá)
                         if (hsv[0] in 34f..64f && hsv[1] >= 0.48f && hsv[2] >= 0.62f) {
                             gold++
                         } else if ((hsv[0] <= 18f || hsv[0] >= 342f) && hsv[1] >= 0.55f && hsv[2] >= 0.45f) {
@@ -404,7 +693,6 @@ class MinigameVisionEngine {
         width: Int,
         height: Int
     ): MinigameVisionFrame {
-        // Sledujeme horní třetinu obrazovky, zda je pohybující se blok srovnaný na střed (0.44..0.56)
         val bandTop = (height * 0.18f).toInt()
         val bandBottom = (height * 0.42f).toInt().coerceAtLeast(bandTop + 1)
 
@@ -478,10 +766,6 @@ class MinigameVisionEngine {
     }
 
     companion object {
-        /**
-         * Rychlý převod ARGB -> HSV (bez Android Color.RGBToHSV, takže funguje v pure JVM JUnit testech).
-         * Vrací pole [H (0..360), S (0..1), V (0..1)].
-         */
         fun rgbToHsvFast(argb: Int): FloatArray {
             val r = ((argb shr 16) and 0xFF) / 255f
             val g = ((argb shr 8) and 0xFF) / 255f

@@ -1,5 +1,14 @@
 # Changelog — Korect Asistent
 
+## v1.4.1 (2026-12-14)
+- **Klidný průzkum mapy (`Explore Patrol`) + sledování zelené okrajové šipky:** Když zelená zóna v Robot Runu není v záběru (je na druhé straně mapy), AI nejdřív zkontroluje okraje obrazovky (s 2-snímkovým filtrem proti probliknutí), a jinak po klidné 0,65s pauze plynule prochází nejdelší volné chodby mimo vánoční dárky a blesky — se zámkem směru a 0,6s cooldownem zatáčení, takže necuká a nešílí.
+
+## v1.4.0 (2026-12-14)
+- **Učení z chyb (`MistakeMemory`):** AI si ukládá každou otázku i její vyhodnocení — chybné odpovědi natvrdo vyloučí pro příští opakování (funguje i při zamíchaných barvách tlačítek) a ověřené správné odpovědi příště zvolí okamžitě ze 100% paměti. Přehled naučených otázek + tlačítko pro vymazání v Nastavení.
+- **Oprava Robot Run CV proti vánočním dárkům a překážkám:** Skutečné zelené bezpečné pole nyní vyžaduje souvislou čistou zelenou plochu (≥ 4 buňky bez barevného šumu dárků/mašlí). Pokud zelené pole zatím nesvítí, AI nechodí do dárků ani do blesků — drží se volné pochozí podlahy a učí se dočasně obcházet místa, kde se zasekne.
+- **Oprava horního HUD počitadla (`✓ / ✗ / Ot.`):** Přidána vícejazyčná detekce vyhodnocení (EN/CZ/SK/DE včetně *Richtig/Falsch* + zelené/červené pozadí), rychlejší polling po odpovědi (240 ms) a okamžité počítání zodpovězených otázek i v módech bez textu „1 of 10“.
+- **Plný běh WebView na pozadí:** Lifecycle observer udržuje `WebView.onResume()` a `resumeTimers()` aktivní i při přepnutí aplikace do pozadí.
+
 ## v1.3.0 (2026-12-14)
 - **Oprava klikání na reálném Kahootu:** Odpovědi se nyní klikají primárně **nativním Android `MotionEvent` dotykem (`isTrusted=true`)** přesně na střed souřadnic zvoleného tlačítka + plným JS `PointerEvent`/`MouseEvent` zálohováním a automatickým opakováním kliknutí po 1,6 s, pokud otázka zůstane na obrazovce.
 - **Mnohem přesnější Gemini AI (včetně němčiny/angličtiny):** Vždy přikládá GPU `PixelCopy` screenshot a používá Chain-of-Thought (`reasoning` před `correctIndices`), vylepšené čtení textu otázky (už nebere pilulku „Quiz“ jako otázku) a seřazení všech 4 možností podle vizuální mřížky.

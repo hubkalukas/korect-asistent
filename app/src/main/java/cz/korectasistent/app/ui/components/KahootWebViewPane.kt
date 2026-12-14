@@ -18,6 +18,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -29,6 +31,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import cz.korectasistent.app.engine.KahootDomScripts
 import cz.korectasistent.app.model.MinigameVisionFrame
 
@@ -41,8 +46,22 @@ fun KahootWebViewPane(
     onWebViewAttached: (WebView?) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    DisposableEffect(Unit) {
+    val webViewHolder = remember { mutableStateOf<WebView?>(null) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    // Udržuje WebView JS časovače i WebSocket 100% aktivní i při přepnutí do pozadí / na jiný profil!
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP || event == Lifecycle.Event.ON_RESUME) {
+                webViewHolder.value?.let { wv ->
+                    wv.onResume()
+                    wv.resumeTimers()
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
             onWebViewAttached(null)
         }
     }
@@ -82,6 +101,7 @@ fun KahootWebViewPane(
                             view?.evaluateJavascript(KahootDomScripts.DISMISS_COOKIES_JS, null)
                         }
                     }
+                    webViewHolder.value = this
                     onWebViewAttached(this)
                     if (initialUrl.isNotBlank()) {
                         loadUrl(initialUrl)
@@ -89,6 +109,7 @@ fun KahootWebViewPane(
                 }
             },
             update = { webView ->
+                webViewHolder.value = webView
                 onWebViewAttached(webView)
             }
         )

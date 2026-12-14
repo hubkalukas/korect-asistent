@@ -39,9 +39,11 @@ Set-Location $ProjectRoot
 switch ($Action) {
     "test" {
         .\gradlew.bat testDebugUnitTest --no-daemon
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }
     "build" {
         .\gradlew.bat testDebugUnitTest assembleRelease --no-daemon
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         $verLine = Select-String -Path "app\build.gradle.kts" -Pattern 'versionName\s*=\s*"([^"]+)"' | Select-Object -First 1
         $ver = if ($verLine) { $verLine.Matches[0].Groups[1].Value } else { "dev" }
         $outApk = Join-Path $ProjectRoot "KorectAsistent-v$ver.apk"

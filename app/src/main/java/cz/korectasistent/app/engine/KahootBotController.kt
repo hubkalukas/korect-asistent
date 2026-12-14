@@ -20,6 +20,7 @@ import android.webkit.WebView
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import cz.korectasistent.app.data.GeminiQuizClient
+import cz.korectasistent.app.data.MistakeMemory
 import cz.korectasistent.app.data.SecureKeyVault
 import cz.korectasistent.app.service.KahootKeepAliveService
 import cz.korectasistent.app.model.BotLogEntry
@@ -63,6 +64,7 @@ import kotlin.random.Random
 class KahootBotController(application: Application) : AndroidViewModel(application) {
 
     val vault = SecureKeyVault(application)
+    private val mistakeMemory = MistakeMemory(application)
     private val geminiClient = GeminiQuizClient()
     private val accuracyPlanner = AccuracyPlanner()
     private val visionEngine = MinigameVisionEngine()
@@ -90,7 +92,9 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
         BotUiState(
             hasApiKey = vault.hasApiKey(),
             maskedApiKey = vault.getMaskedApiKey(),
-            accuracy = accuracyPlanner.snapshot()
+            accuracy = accuracyPlanner.snapshot(),
+            learnedVerifiedCount = mistakeMemory.stats().verifiedCorrectCount,
+            learnedEliminatedMistakesCount = mistakeMemory.stats().eliminatedMistakesCount
         )
     )
     val uiState: StateFlow<BotUiState> = _uiState.asStateFlow()
@@ -101,6 +105,10 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
     private var lastSolvedFingerprint: String? = null
     private var lastSolvedAt: Long = 0L
     private var lastChosenIndices: List<Int> = emptyList()
+    private var lastAnsweredQuestionText: String = ""
+    private var lastAnsweredOptionTexts: List<String> = emptyList()
+    private var lastAnsweredChosenTexts: List<String> = emptyList()
+    private var lastAnsweredTypedText: String? = null
     private var retryCountForCurrentQuestion: Int = 0
     private var solvingInProgress = false
     private var awaitingFeedbackForQuestion = false
@@ -146,6 +154,22 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
     suspend fun testApiKey(candidateKey: String? = null): Result<String> {
         val key = candidateKey?.takeIf { it.isNotBlank() } ?: vault.getApiKey().orEmpty()
         return geminiClient.testApiKey(key)
+    }
+
+    fun clearMistakeMemory() {
+        mistakeMemory.clearAll()
+        refreshMemoryStats()
+        addLog("Paměť chyb vymazána", "AI se začne učit od nuly.", LogSeverity.INFO)
+    }
+
+    private fun refreshMemoryStats() {
+        val s = mistakeMemory.stats()
+        _uiState.update {
+            it.copy(
+                learnedVerifiedCount = s.verifiedCorrectCount,
+                learnedEliminatedMistakesCount = s.eliminatedMistakesCount
+            )
+        }
     }
 
     private fun refreshApiKeyState() {
@@ -334,7 +358,8 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
                         }
                     }
                 }
-                delay(420L)
+                // Rychlejší polling (240 ms) hned po odpovědi, aby nikdy neunikla krátká obrazovka výsledku v Robot Runu!
+                delay(if (awaitingFeedbackForQuestion) 240L else 380L)
             }
         }
     }
@@ -440,10 +465,18 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
                     awaitingFeedbackForQuestion = false
                     val correct = snap.feedbackResult == FeedbackOutcome.CORRECT
                     accuracyPlanner.recordOutcome(correct)
+                    mistakeMemory.recordResult(
+                        questionText = lastAnsweredQuestionText,
+                        optionTexts = lastAnsweredOptionTexts,
+                        chosenOptionTexts = lastAnsweredChosenTexts,
+                        chosenTypedAnswer = lastAnsweredTypedText,
+                        wasCorrect = correct
+                    )
+                    refreshMemoryStats()
                     val acc = accuracyPlanner.snapshot()
                     _uiState.update { it.copy(accuracy = acc) }
                     addLog(
-                        if (correct) "Vyhodnoceno: Správně ✓" else "Vyhodnoceno: Špatně ✗",
+                        if (correct) "Vyhodnoceno: Správně ✓ (zapamatováno)" else "Vyhodnoceno: Špatně ✗ (vyloučeno z příště)",
                         "Stav: ${acc.actualCorrect} ✓ / ${acc.actualWrong} ✗ (${acc.currentAccuracyPercent} %) • ${acc.summaryCz}",
                         if (correct) LogSeverity.SUCCESS else LogSeverity.WARNING
                     )
@@ -540,18 +573,49 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
                 else "$qLabel • Gemini analyzuje správnou odpověď…"
             )
 
-            val decision = if (offlineTestAiActive && snap.url.startsWith("file:///android_asset/kahoot_test_suite.html")) {
+            val optionTexts = snap.options.map { it.text }
+            val verifiedFromMemory = mistakeMemory.findVerifiedCorrectIndices(snap.questionText, optionTexts)
+            val eliminatedFromMemory = mistakeMemory.findEliminatedWrongIndices(snap.questionText, optionTexts)
+            val eliminatedLabels = mistakeMemory.getEliminatedWrongLabels(snap.questionText, optionTexts)
+
+            val rawDecision = if (offlineTestAiActive && snap.url.startsWith("file:///android_asset/kahoot_test_suite.html")) {
                 solveLocalHarnessQuestion(webView, snap)
+            } else if (verifiedFromMemory.isNotEmpty() && snap.questionType != QuestionType.TYPE_ANSWER) {
+                val wrongPool = (0 until snap.options.size).filter { it !in verifiedFromMemory }
+                cz.korectasistent.app.model.QuizAiDecision(
+                    correctIndices = verifiedFromMemory,
+                    wrongIndices = wrongPool,
+                    confidence = 1.0,
+                    explanation = "Okamžitě zvoleno z paměti (již ověřeno jako správné ✓).",
+                    modelUsed = "Naučená paměť",
+                    latencyMs = 5L
+                )
             } else {
-                // U reálného webového Kahootu VŽDY přilož GPU PixelCopy screenshot, aby Gemini vidělo obrázek, otázku i všechny 4 barevné dlaždice!
+                // U reálného webového Kahootu VŽDY přilož GPU PixelCopy screenshot + vyloučené minulé chyby!
                 val screenshot = captureWebViewBitmap(webView, maxWidth = 760)
-                val result = geminiClient.solveQuestion(apiKey, snap, screenshot)
+                val result = geminiClient.solveQuestion(apiKey, snap, screenshot, eliminatedLabels)
                 screenshot?.recycle()
 
                 result.getOrElse { err ->
                     addLog("$qLabel • Chyba AI", err.message ?: "Neznámá chyba", LogSeverity.ERROR)
                     _uiState.update { it.copy(lastError = err.message) }
                     return
+                }
+            }
+
+            // Tvrdý filtr proti opakování stejné chyby (pokud nechceme záměrně udělat chybu!)
+            val filteredCorrect = rawDecision.correctIndices.filter { it !in eliminatedFromMemory }
+            val decision = if (filteredCorrect.isNotEmpty() || snap.questionType == QuestionType.TYPE_ANSWER) {
+                rawDecision.copy(correctIndices = filteredCorrect.ifEmpty { rawDecision.correctIndices })
+            } else {
+                val safeFallback = (0 until snap.options.size).firstOrNull { it !in eliminatedFromMemory }
+                if (safeFallback != null) {
+                    rawDecision.copy(
+                        correctIndices = listOf(safeFallback),
+                        explanation = "Učení z chyb: původní volba byla dříve špatně, volím jinou možnost."
+                    )
+                } else {
+                    rawDecision
                 }
             }
 
@@ -569,6 +633,12 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
                 } else {
                     decision.typedAnswer ?: ""
                 }
+                lastAnsweredQuestionText = snap.questionText
+                lastAnsweredOptionTexts = emptyList()
+                lastAnsweredChosenTexts = emptyList()
+                lastAnsweredTypedText = answerToType
+                accuracyPlanner.markQuestionAnswered()
+                _uiState.update { it.copy(accuracy = accuracyPlanner.snapshot()) }
                 evalJs(webView, KahootDomScripts.typeAnswerJs(answerToType))
                 awaitingFeedbackForQuestion = true
                 addLog(
@@ -578,7 +648,8 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
                 )
             } else {
                 val chosenIndices = if (shouldMiss) {
-                    val wrong = decision.wrongIndices.firstOrNull()
+                    val wrong = eliminatedFromMemory.firstOrNull()
+                        ?: decision.wrongIndices.firstOrNull()
                         ?: (0 until snap.options.size).firstOrNull { it !in decision.correctIndices }
                         ?: 0
                     listOf(wrong)
@@ -589,6 +660,12 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
                 val isMulti = snap.questionType == QuestionType.MULTI_SELECT && snap.hasSubmitButton
                 lastChosenIndices = chosenIndices
                 lastSolvedAt = System.currentTimeMillis()
+                lastAnsweredQuestionText = snap.questionText
+                lastAnsweredOptionTexts = snap.options.map { it.text }
+                lastAnsweredChosenTexts = chosenIndices.mapNotNull { snap.options.getOrNull(it)?.text }
+                lastAnsweredTypedText = null
+                accuracyPlanner.markQuestionAnswered()
+                _uiState.update { it.copy(accuracy = accuracyPlanner.snapshot()) }
                 performReliableOptionClick(webView, snap, chosenIndices, isMulti)
                 awaitingFeedbackForQuestion = true
 

@@ -231,5 +231,7 @@ data class BotUiState(
     val logs: List<BotLogEntry> = emptyList(),
     val lastError: String? = null,
     val hasApiKey: Boolean = false,
-    val maskedApiKey: String = ""
+    val maskedApiKey: String = "",
+    val learnedVerifiedCount: Int = 0,
+    val learnedEliminatedMistakesCount: Int = 0
 )

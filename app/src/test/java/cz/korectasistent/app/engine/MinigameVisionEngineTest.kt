@@ -103,4 +103,79 @@ class MinigameVisionEngineTest {
 
         assertTrue("Vycentrovaný blok má spustit položení (tap)", frame.shouldTapTarget)
     }
+
+    @Test
+    fun ignoresMulticolorChristmasPresentsWithSmallGreenRibbon() {
+        val width = 180
+        val height = 280
+        val lavenderFloor = 0xFFA286A5.toInt() // rovnoměrná šedofialová podlaha z Robot Runu
+        val presentRed = 0xFFD92638.toInt()
+        val presentPurple = 0xFF7C3AED.toInt()
+        val presentOrange = 0xFFF97316.toInt()
+        val tinyGreenRibbon = 0xFF22C55E.toInt()
+
+        val pixels = IntArray(width * height) { lavenderFloor }
+
+        // Vpravo dárky (multicolor clutter: červená, fialová, oranžová + malý zelený proužek)
+        for (y in 120 until 240) {
+            for (x in 115 until 170) {
+                pixels[y * width + x] = when ((x + y) % 5) {
+                    0 -> presentRed
+                    1 -> presentPurple
+                    2 -> presentOrange
+                    3 -> presentRed
+                    else -> tinyGreenRibbon
+                }
+            }
+        }
+
+        val engine = MinigameVisionEngine()
+        val frame = engine.analyzePixels(pixels, width, height, KahootGameMode.ROBOT_RUN_SAFE_ZONE)
+
+        // Nesmí se nechat napálit zelenou stuhou na dárcích a poslat hráče doprava do překážek (x > 0.65)!
+        val target = frame.safeTarget
+        if (target != null) {
+            assertTrue("Nesmí mířit do dárků vpravo (target.normX=${target.normX})", target.normX < 0.62f)
+        }
+        assertTrue("Musí vědět, že skutečné zelené pole nesvítí", frame.safeZoneConfidence < 0.4f)
+    }
+
+    @Test
+    fun calmExplorePatrolHoldsSteadyDirectionAndNeverWalksIntoPresents() {
+        val width = 180
+        val height = 280
+        val lavenderFloor = 0xFFA286A5.toInt()
+        val presentRed = 0xFFD92638.toInt()
+        val presentPurple = 0xFF7C3AED.toInt()
+
+        val pixels = IntArray(width * height) { lavenderFloor }
+        // Dárky blokují pravou stranu (x >= 115) — realistický vícebarevný vzor dárků a mašlí
+        for (y in 80 until 250) {
+            for (x in 115 until 175) {
+                pixels[y * width + x] = if (((x / 3) + (y / 3)) % 2 == 0) presentRed else presentPurple
+            }
+        }
+
+        val engine = MinigameVisionEngine()
+        // První snímky musí zůstat klidné (rozhlížení bez cukání)
+        val first = engine.analyzePixels(pixels, width, height, KahootGameMode.ROBOT_RUN_SAFE_ZONE)
+        assertTrue("Na prvním snímku nesmí cukat", first.steeringDx == 0f && first.steeringDy == 0f)
+
+        // Po ~0,65 s (10 snímků) se spustí klidný průzkum
+        var patrolStart = first
+        for (i in 1..11) {
+            patrolStart = engine.analyzePixels(pixels, width, height, KahootGameMode.ROBOT_RUN_SAFE_ZONE)
+        }
+        assertNotNull("Po pauze má spustit klidný průzkum volné chodby", patrolStart.safeTarget)
+        assertTrue("Nesmí mířit doprava do dárků (dx=${patrolStart.steeringDx})", patrolStart.steeringDx <= 0f)
+
+        // Následujících 6 snímků musí držet STEJNÝ klidný směr (žádné šílení/přepínání sem-tam)
+        for (i in 1..6) {
+            val next = engine.analyzePixels(pixels, width, height, KahootGameMode.ROBOT_RUN_SAFE_ZONE)
+            assertTrue(
+                "Průzkum musí držet klidný směr bez cukání",
+                next.steeringDx == patrolStart.steeringDx && next.steeringDy == patrolStart.steeringDy
+            )
+        }
+    }
 }

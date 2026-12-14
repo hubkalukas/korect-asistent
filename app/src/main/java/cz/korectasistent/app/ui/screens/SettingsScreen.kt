@@ -261,7 +261,45 @@ fun SettingsScreen(
             }
         }
 
-        // Karta 3: Chování aplikace
+        // Karta 3: Paměť chyb (učení z předchozích otázek)
+        Card(
+            colors = CardDefaults.cardColors(containerColor = SlateSurface),
+            border = BorderStroke(1.dp, SlateBorder),
+            shape = RoundedCornerShape(18.dp)
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "Učení z chyb (Paměť otázek)",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = Color.White
+                )
+                Text(
+                    text = "Ověřených správných odpovědí: ${uiState.learnedVerifiedCount} • Vyloučených chybných voleb: ${uiState.learnedEliminatedMistakesCount}",
+                    color = EmeraldSuccess,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = "AI si ukládá, které odpovědi Kahoot vyhodnotil jako správné nebo chybné (funguje i při promíchání barev tlačítek), takže stejnou chybu příště neudělá.",
+                    color = SlateTextSecondary,
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp
+                )
+                OutlinedButton(
+                    onClick = { controller.clearMistakeMemory() },
+                    enabled = uiState.learnedVerifiedCount > 0 || uiState.learnedEliminatedMistakesCount > 0,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Default.DeleteOutline, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Text(" Vymazat naučenou paměť")
+                }
+            }
+        }
+
+        // Karta 4: Chování aplikace
         Card(
             colors = CardDefaults.cardColors(containerColor = SlateSurface),
             border = BorderStroke(1.dp, SlateBorder),
