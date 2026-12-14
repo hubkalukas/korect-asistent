@@ -67,22 +67,43 @@ object KahootDomScripts {
                 const nickInput = Array.from(document.querySelectorAll('#nickname, input[name="nickname"], [data-functional-selector="username-input"], input[placeholder*="nickname" i], input[placeholder*="přezdívk" i]')).find(isVisible);
                 const spinBtn = Array.from(document.querySelectorAll('[data-functional-selector="nickname-generator-spin-button"], button[aria-label*="spin" i]')).find(isVisible);
 
-                // 3. Answer buttons
-                let answerNodes = Array.from(document.querySelectorAll(
-                    '[data-functional-selector^="answer-"], [data-functional-selector^="question-choice-"], button[data-functional-selector*="choice"]'
-                )).filter(isVisible);
+                // 3. Answer buttons (deduplicated & sorted visually top-to-bottom, left-to-right)
+                const dedupeAndSortButtons = (list) => {
+                    const out = [];
+                    for (const el of list) {
+                        if (!isVisible(el)) continue;
+                        const r = el.getBoundingClientRect();
+                        if (r.width < 40 || r.height < 32) continue;
+                        const dup = out.some(prev => {
+                            const pr = prev.getBoundingClientRect();
+                            return Math.abs(pr.left - r.left) < 12 && Math.abs(pr.top - r.top) < 12;
+                        });
+                        if (!dup) out.push(el);
+                    }
+                    out.sort((a, b) => {
+                        const ra = a.getBoundingClientRect();
+                        const rb = b.getBoundingClientRect();
+                        if (Math.abs(ra.top - rb.top) > 24) return ra.top - rb.top;
+                        return ra.left - rb.left;
+                    });
+                    return out;
+                };
 
-                // Fallback: Kahoot 4 colored tiles if data-functional-selector changed
-                if (answerNodes.length === 0) {
-                    const candidateButtons = Array.from(document.querySelectorAll('button')).filter(b => {
+                let answerNodes = dedupeAndSortButtons(Array.from(document.querySelectorAll(
+                    '[data-functional-selector^="answer-"], [data-functional-selector^="question-choice-"], button[data-functional-selector*="choice"]'
+                )));
+
+                // Fallback: Kahoot 2x2 colored tiles if data-functional-selector changed or only matched partially
+                if (answerNodes.length < 2) {
+                    const candidateButtons = dedupeAndSortButtons(Array.from(document.querySelectorAll('button, [role="button"]')).filter(b => {
                         if (!isVisible(b)) return false;
                         const r = b.getBoundingClientRect();
-                        return r.width >= vw * 0.35 && r.height >= 44 && r.top >= vh * 0.22;
-                    });
+                        return r.width >= vw * 0.30 && r.height >= 42 && r.top >= vh * 0.25 && r.bottom <= vh * 0.96;
+                    }));
                     if (candidateButtons.length >= 2 && candidateButtons.length <= 4) {
                         const hasQuizColors = candidateButtons.some(b => {
                             const bg = window.getComputedStyle(b).backgroundColor || '';
-                            return bg.includes('226, 27, 60') || bg.includes('19, 104, 206') || bg.includes('216, 158, 0') || bg.includes('38, 137, 12') || bg.includes('134, 76, 191');
+                            return bg.includes('226, 27, 60') || bg.includes('19, 104, 206') || bg.includes('216, 158, 0') || bg.includes('38, 137, 12') || bg.includes('134, 76, 191') || bg.includes('208, 25, 55') || bg.includes('18, 96, 190');
                         });
                         if (hasQuizColors) answerNodes = candidateButtons;
                     }
@@ -116,13 +137,34 @@ object KahootDomScripts {
                     return sel.includes('submit') || t === 'submit' || t === 'odeslat' || t === 'potvrdit';
                 });
 
-                // Question text (only visible!)
-                const qTitleEl = Array.from(document.querySelectorAll(
+                // Question text (prefer explicit block-title, ignore short pills like "Quiz", fallback to widest text box above answers!)
+                let questionText = '';
+                const explicitQ = Array.from(document.querySelectorAll(
                     '[data-functional-selector="block-title"], [data-functional-selector="question-title"], h1, h2'
-                )).find(isVisible);
-                const questionText = qTitleEl
-                    ? (qTitleEl.innerText || '').replace(/\s+/g, ' ').trim()
-                    : '';
+                )).find(el => {
+                    if (!isVisible(el)) return false;
+                    const txt = (el.innerText || '').replace(/\s+/g, ' ').trim();
+                    return txt.length >= 6 && txt.toLowerCase() !== 'quiz' && txt.toLowerCase() !== 'true or false';
+                });
+                if (explicitQ) {
+                    questionText = (explicitQ.innerText || '').replace(/\s+/g, ' ').trim();
+                } else if (options.length >= 2) {
+                    const firstOptTop = options[0].top * vh;
+                    const candidates = Array.from(document.querySelectorAll('div, p, span, h1, h2, h3')).filter(el => {
+                        if (!isVisible(el) || el.closest('button')) return false;
+                        const r = el.getBoundingClientRect();
+                        const txt = (el.innerText || '').replace(/\s+/g, ' ').trim();
+                        return r.bottom <= firstOptTop + 8 && r.width >= vw * 0.45 && txt.length >= 8 && txt.length <= 280 && txt.toLowerCase() !== 'quiz';
+                    });
+                    candidates.sort((a, b) => {
+                        const ta = (a.innerText || '').trim().length;
+                        const tb = (b.innerText || '').trim().length;
+                        return tb - ta;
+                    });
+                    if (candidates[0]) {
+                        questionText = (candidates[0].innerText || '').replace(/\s+/g, ' ').trim();
+                    }
+                }
 
                 // Question counter (e.g. "3 of 10", "3 / 10", or progress segments) - ONLY visible elements!
                 let questionIndex = null;
@@ -350,36 +392,61 @@ object KahootDomScripts {
         val arr = indices.joinToString(",")
         return """
             (function() {
+                const isVis = (el) => {
+                    if (!el) return false;
+                    const s = window.getComputedStyle(el);
+                    if (s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity || '1') < 0.05) return false;
+                    const r = el.getBoundingClientRect();
+                    return r.width > 40 && r.height > 32;
+                };
+                const fireFullClick = (el) => {
+                    const r = el.getBoundingClientRect();
+                    const cx = r.left + r.width * 0.5;
+                    const cy = r.top + r.height * 0.5;
+                    const opts = { bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy, button: 0, buttons: 1 };
+                    try { el.dispatchEvent(new PointerEvent('pointerdown', Object.assign({ pointerId: 1, pointerType: 'touch', isPrimary: true }, opts))); } catch (e) {}
+                    try { el.dispatchEvent(new MouseEvent('mousedown', opts)); } catch (e) {}
+                    try { el.dispatchEvent(new PointerEvent('pointerup', Object.assign({ pointerId: 1, pointerType: 'touch', isPrimary: true }, opts))); } catch (e) {}
+                    try { el.dispatchEvent(new MouseEvent('mouseup', opts)); } catch (e) {}
+                    try { el.dispatchEvent(new MouseEvent('click', opts)); } catch (e) {}
+                    try { el.click(); } catch (e) {}
+                };
                 let nodes = Array.from(document.querySelectorAll(
                     '[data-functional-selector^="answer-"], [data-functional-selector^="question-choice-"], button[data-functional-selector*="choice"]'
-                )).filter(el => el.offsetParent !== null);
-                if (nodes.length === 0) {
+                )).filter(isVis);
+                if (nodes.length < 2) {
                     const vw = window.innerWidth || 1;
                     const vh = window.innerHeight || 1;
-                    nodes = Array.from(document.querySelectorAll('button')).filter(b => {
-                        if (b.offsetParent === null) return false;
+                    nodes = Array.from(document.querySelectorAll('button, [role="button"]')).filter(b => {
+                        if (!isVis(b)) return false;
                         const r = b.getBoundingClientRect();
-                        return r.width >= vw * 0.35 && r.height >= 44 && r.top >= vh * 0.22;
+                        return r.width >= vw * 0.30 && r.height >= 42 && r.top >= vh * 0.25 && r.bottom <= vh * 0.96;
                     });
                 }
+                nodes.sort((a, b) => {
+                    const ra = a.getBoundingClientRect();
+                    const rb = b.getBoundingClientRect();
+                    if (Math.abs(ra.top - rb.top) > 24) return ra.top - rb.top;
+                    return ra.left - rb.left;
+                });
                 const picks = [$arr];
                 let clicked = 0;
                 for (const idx of picks) {
                     if (nodes[idx]) {
-                        nodes[idx].click();
+                        fireFullClick(nodes[idx]);
                         clicked++;
                     }
                 }
                 if ($clickSubmit) {
                     setTimeout(() => {
                         const submit = Array.from(document.querySelectorAll('button')).find(b => {
-                            if (b.offsetParent === null) return false;
+                            if (!isVis(b)) return false;
                             const sel = (b.getAttribute('data-functional-selector') || '').toLowerCase();
                             const t = (b.innerText || '').trim().toLowerCase();
                             return sel.includes('submit') || t === 'submit' || t === 'odeslat' || t === 'potvrdit';
                         });
-                        if (submit) submit.click();
-                    }, 180);
+                        if (submit) fireFullClick(submit);
+                    }, 220);
                 }
                 return clicked > 0;
             })();
@@ -546,6 +613,30 @@ object KahootDomScripts {
                 }, null, 2);
             } catch (e) {
                 return JSON.stringify({ error: String(e) });
+            }
+        })();
+    """.trimIndent()
+
+    /**
+     * Záložní zachycení HTML5 <canvas> přímo z JS (funguje i při úplné minimalizaci na pozadí,
+     * kdy Android PixelCopy nemá aktivní okno).
+     */
+    val CAPTURE_CANVAS_DATA_URL_JS = """
+        (function() {
+            try {
+                const canvases = Array.from(document.querySelectorAll('canvas')).filter(c => c.width > 40 && c.height > 40);
+                if (canvases.length === 0) return 'null';
+                canvases.sort((a, b) => (b.width * b.height) - (a.width * a.height));
+                const src = canvases[0];
+                const tmp = document.createElement('canvas');
+                const scale = Math.min(1, 180 / Math.max(1, src.width));
+                tmp.width = Math.max(16, Math.round(src.width * scale));
+                tmp.height = Math.max(16, Math.round(src.height * scale));
+                const ctx = tmp.getContext('2d');
+                ctx.drawImage(src, 0, 0, tmp.width, tmp.height);
+                return tmp.toDataURL('image/jpeg', 0.65);
+            } catch (e) {
+                return 'null';
             }
         })();
     """.trimIndent()

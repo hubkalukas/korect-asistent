@@ -1,5 +1,11 @@
 # Changelog — Korect Asistent
 
+## v1.3.0 (2026-12-14)
+- **Oprava klikání na reálném Kahootu:** Odpovědi se nyní klikají primárně **nativním Android `MotionEvent` dotykem (`isTrusted=true`)** přesně na střed souřadnic zvoleného tlačítka + plným JS `PointerEvent`/`MouseEvent` zálohováním a automatickým opakováním kliknutí po 1,6 s, pokud otázka zůstane na obrazovce.
+- **Mnohem přesnější Gemini AI (včetně němčiny/angličtiny):** Vždy přikládá GPU `PixelCopy` screenshot a používá Chain-of-Thought (`reasoning` před `correctIndices`), vylepšené čtení textu otázky (už nebere pilulku „Quiz“ jako otázku) a seřazení všech 4 možností podle vizuální mřížky.
+- **Plynulejší chození v aréně (Robot Run / Zelené pole):** Hybridní režim táhne prstem od pozice hráče do zelené bezpečné zóny a každých 420 ms obnovuje přímý tap na cíl + směrové klávesy (funguje pro tap-to-move, follow-finger i joystick).
+- **Hraní na pozadí i při hraní za jiný profil:** Automatický režim **Picture-in-Picture (plovoucí mini-okno)** při přepnutí do jiné aplikace (např. Chrome / druhý profil) + **Foreground Service** (`KahootKeepAliveService`) s notifikací + JS `<canvas>` záloha pro CV při úplné minimalizaci.
+
 ## v1.2.0 (2026-12-14)
 - **Submarine Squad — dynamické zaměření tlačítka Boost z DOMu:** přesný střed tlačítka se čte z `getBoundingClientRect()` místo pevné pozice.
 - **Bezpečnostní zpřísnění pro veřejný GitHub:**

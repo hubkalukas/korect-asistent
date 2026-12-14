@@ -171,26 +171,30 @@ class GeminiQuizClient {
 
     private fun buildQuizPrompt(snapshot: KahootDomSnapshot): String {
         val sb = StringBuilder()
-        sb.appendLine("Jsi extrémně přesný kvízový a Kahoot AI řešitel.")
-        sb.appendLine("Pečlivě přečti otázku (POZOR na zápory jako NENÍ / NEPATŘÍ / NOT / EXCEPT), zkontroluj obrázek pokud je přiložen, a u matematiky/logiky krok po kroku ověř výpočet.")
+        sb.appendLine("Jsi nejpřesnější vícejazyčný (čeština, němčina, angličtina, slovenština) kvízový AI řešitel.")
+        sb.appendLine("DŮLEŽITÉ: Pokud je přiložen snímek obrazovky, přečti otázku i VŠECHNY barevné možnosti (červený ▲ [0], modrý ◆ [1], žlutý ● [2], zelený ■ [3]) primárně ze snímku obrazovky a porovnej je s textem níže.")
+        sb.appendLine("Pozor na zápory (NENÍ / NEPATŘÍ / NOT / NICHT / KEIN) a u cizích jazyků si otázku i každou ze 4 možností pečlivě přelož a ověř, než zvolíš index!")
         sb.appendLine("Typ otázky: ${snapshot.questionType.name}")
         if (snapshot.questionText.isNotBlank()) {
-            sb.appendLine("Otázka: ${snapshot.questionText}")
+            sb.appendLine("Text otázky z DOMu: ${snapshot.questionText}")
         }
         if (snapshot.options.isNotEmpty()) {
-            sb.appendLine("Možnosti (indexované od 0):")
+            sb.appendLine("Možnosti z DOMu (indexované od 0: [0]=červená ▲, [1]=modrá ◆, [2]=žlutá ●, [3]=zelená ■):")
             snapshot.options.forEach { opt ->
                 val textLabel = opt.text.ifBlank { "(bez textu – přečti z obrázku)" }
                 sb.appendLine("  [${opt.index}] (${opt.shape}): $textLabel")
             }
         }
+        if (snapshot.pageTextSnippet.isNotBlank()) {
+            sb.appendLine("Kontext obrazovky: ${snapshot.pageTextSnippet.take(200)}")
+        }
         sb.appendLine()
-        sb.appendLine("Vrať VÝHRADNĚ platný JSON objekt bez markdownu:")
-        sb.appendLine("""{"correctIndices": [0], "wrongIndices": [1, 2, 3], "typedAnswer": "text pokud je TYPE_ANSWER jinak null", "typedWrongAnswer": "uvěřitelná chybná textová odpověď nebo null", "confidence": 0.98, "explanation": "stručné české vysvětlení (max 1 věta)"}""")
+        sb.appendLine("Vrať VÝHRADNĚ platný JSON objekt bez markdownu. NEJPRVE vyplň pole 'reasoning' (krátce přelož otázku a vyhodnoť všechny 4 možnosti), a TEPRVE POTOM vyber 'correctIndices':")
+        sb.appendLine("""{"reasoning": "krátké ověření otázky a všech možností česky", "correctIndices": [0], "wrongIndices": [1, 2, 3], "typedAnswer": "text pokud je TYPE_ANSWER jinak null", "typedWrongAnswer": "uvěřitelná chybná textová odpověď nebo null", "confidence": 0.99, "explanation": "stručné české vysvětlení správné volby (max 1 věta)"}""")
         sb.appendLine("Pravidla:")
-        sb.appendLine("- Pro QUIZ / TRUE_FALSE dej do correctIndices přesně 1 správný index a do wrongIndices všechny zbývající chybné indexy.")
+        sb.appendLine("- Pro QUIZ / TRUE_FALSE dej do correctIndices přesně 1 nejpřesnější správný index (0..3) a do wrongIndices všechny zbývající chybné indexy.")
         sb.appendLine("- Pro MULTI_SELECT dej do correctIndices všechny správné indexy a do wrongIndices chybné indexy.")
-        sb.appendLine("- Indexy musí být vždy platná čísla v rozsahu nabízených možností.")
+        sb.appendLine("- Index [0]=červená vlevo nahoře, [1]=modrá vpravo nahoře, [2]=žlutá vlevo dole, [3]=zelená vpravo dole.")
         return sb.toString()
     }
 

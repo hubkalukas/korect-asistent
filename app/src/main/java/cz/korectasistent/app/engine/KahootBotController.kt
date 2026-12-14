@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.Application
 import android.content.ContextWrapper
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Rect
 import android.os.Build
@@ -12,6 +13,7 @@ import android.os.Looper
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.util.Base64
 import android.util.Log
 import android.view.PixelCopy
 import android.webkit.WebView
@@ -19,6 +21,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import cz.korectasistent.app.data.GeminiQuizClient
 import cz.korectasistent.app.data.SecureKeyVault
+import cz.korectasistent.app.service.KahootKeepAliveService
 import cz.korectasistent.app.model.BotLogEntry
 import cz.korectasistent.app.model.BotUiState
 import cz.korectasistent.app.model.FeedbackOutcome
@@ -96,6 +99,9 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
     private var lastSubmittedPinAt = 0L
     private var lastSubmittedNickAt = 0L
     private var lastSolvedFingerprint: String? = null
+    private var lastSolvedAt: Long = 0L
+    private var lastChosenIndices: List<Int> = emptyList()
+    private var retryCountForCurrentQuestion: Int = 0
     private var solvingInProgress = false
     private var awaitingFeedbackForQuestion = false
     private var lastNextClickAt = 0L
@@ -240,9 +246,18 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
         )
 
         val startUrl = cfg.normalizedStartUrl()
+        KahootKeepAliveService.startOrUpdate(
+            getApplication(),
+            "Korect Asistent běží (${cfg.nickname.trim()})",
+            "Připojuji se ke hře • Cíl ${cfg.targetAccuracyPercent} %"
+        )
         viewModelScope.launch(Dispatchers.Main) {
             delay(150)
-            webViewRef?.get()?.loadUrl(startUrl)
+            webViewRef?.get()?.let { wv ->
+                wv.onResume()
+                wv.resumeTimers()
+                wv.loadUrl(startUrl)
+            }
         }
 
         startDomMonitorLoop()
@@ -272,6 +287,7 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
         domLoopJob = null
         stopMinigameLoop()
         touchInjector.releaseAll(webViewRef?.get())
+        KahootKeepAliveService.stop(getApplication())
         _uiState.update {
             it.copy(
                 isRunning = false,
@@ -293,6 +309,9 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
         lastSubmittedPinAt = 0L
         lastSubmittedNickAt = 0L
         lastSolvedFingerprint = null
+        lastSolvedAt = 0L
+        lastChosenIndices = emptyList()
+        retryCountForCurrentQuestion = 0
         solvingInProgress = false
         awaitingFeedbackForQuestion = false
         lastNextClickAt = 0L
@@ -394,7 +413,25 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
             KahootPagePhase.QUESTION_ACTIVE -> {
                 val fingerprint = snap.questionFingerprint()
                 if (!solvingInProgress && fingerprint != lastSolvedFingerprint) {
+                    retryCountForCurrentQuestion = 0
                     solveActiveQuestion(webView, snap, fingerprint)
+                } else if (
+                    !solvingInProgress &&
+                    fingerprint == lastSolvedFingerprint &&
+                    retryCountForCurrentQuestion < 2 &&
+                    lastChosenIndices.isNotEmpty() &&
+                    now - lastSolvedAt >= 1650L
+                ) {
+                    // Pokud otázka zůstala nekliknutá na obrazovce (animace / ztracený klik), zopakuj nativní dotyk!
+                    retryCountForCurrentQuestion++
+                    lastSolvedAt = now
+                    val isMulti = snap.questionType == QuestionType.MULTI_SELECT && snap.hasSubmitButton
+                    performReliableOptionClick(webView, snap, lastChosenIndices, isMulti)
+                    addLog(
+                        "Opakuji kliknutí (#$retryCountForCurrentQuestion)",
+                        "Nativní dotyk + JS pointer event na volbu ${lastChosenIndices.map { it + 1 }}",
+                        LogSeverity.WARNING
+                    )
                 }
             }
 
@@ -506,10 +543,8 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
             val decision = if (offlineTestAiActive && snap.url.startsWith("file:///android_asset/kahoot_test_suite.html")) {
                 solveLocalHarnessQuestion(webView, snap)
             } else {
-                // Pokud má otázka obrázek nebo možnosti bez textu, pořiď rychlý screenshot WebView
-                val needsScreenshot = snap.hasMedia || snap.options.any { it.text.isBlank() } || snap.questionText.isBlank()
-                val screenshot = if (needsScreenshot) captureWebViewBitmap(webView, maxWidth = 720) else null
-
+                // U reálného webového Kahootu VŽDY přilož GPU PixelCopy screenshot, aby Gemini vidělo obrázek, otázku i všechny 4 barevné dlaždice!
+                val screenshot = captureWebViewBitmap(webView, maxWidth = 760)
                 val result = geminiClient.solveQuestion(apiKey, snap, screenshot)
                 screenshot?.recycle()
 
@@ -552,7 +587,9 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
                 }
 
                 val isMulti = snap.questionType == QuestionType.MULTI_SELECT && snap.hasSubmitButton
-                evalJs(webView, KahootDomScripts.clickAnswersJs(chosenIndices, clickSubmit = isMulti))
+                lastChosenIndices = chosenIndices
+                lastSolvedAt = System.currentTimeMillis()
+                performReliableOptionClick(webView, snap, chosenIndices, isMulti)
                 awaitingFeedbackForQuestion = true
 
                 val chosenText = chosenIndices.joinToString(", ") { idx ->
@@ -572,6 +609,43 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
             }
         } finally {
             solvingInProgress = false
+        }
+    }
+
+    /**
+     * Spolehlivé kliknutí na zvolené tlačítko odpovědi:
+     * 1) Primárně vyšle NATIVNÍ Android MotionEvent dotyk přesně na střed souřadnic tlačítka
+     *    (prochází isTrusted=true v Reactu / Kahoot.it!).
+     * 2) Jako pojistku pro Multi-Select Submit nebo pozadí doplní i JS Pointer/Mouse/Click event.
+     */
+    private suspend fun performReliableOptionClick(
+        webView: WebView,
+        snap: KahootDomSnapshot,
+        chosenIndices: List<Int>,
+        isMultiSubmit: Boolean
+    ) {
+        var tappedNatively = false
+        withContext(Dispatchers.Main) {
+            webView.onResume()
+            webView.resumeTimers()
+            for (idx in chosenIndices) {
+                val opt = snap.options.getOrNull(idx)
+                if (opt != null && opt.width > 0.02f && opt.height > 0.02f) {
+                    val cx = (opt.left + opt.width * 0.5f).coerceIn(0.05f, 0.95f)
+                    val cy = (opt.top + opt.height * 0.5f).coerceIn(0.08f, 0.94f)
+                    touchInjector.tapNormalized(webView, cx, cy)
+                    tappedNatively = true
+                    if (chosenIndices.size > 1) {
+                        delay(110L)
+                    }
+                }
+            }
+        }
+        if (isMultiSubmit) {
+            delay(180L)
+            evalJs(webView, KahootDomScripts.clickAnswersJs(emptyList(), clickSubmit = true))
+        } else if (!tappedNatively) {
+            evalJs(webView, KahootDomScripts.clickAnswersJs(chosenIndices, clickSubmit = false))
         }
     }
 
@@ -679,6 +753,7 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
                                 val target = visionFrame.safeTarget
                                 val moving = target != null && (visionFrame.steeringDx != 0f || visionFrame.steeringDy != 0f)
                                 if (target != null) {
+                                    val player = visionFrame.playerPosition
                                     touchInjector.steerArena(
                                         webView = wv,
                                         controlMode = _config.value.controlMode,
@@ -686,7 +761,9 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
                                         targetNormY = target.normY,
                                         dx = visionFrame.steeringDx,
                                         dy = visionFrame.steeringDy,
-                                        moving = moving
+                                        moving = moving,
+                                        playerNormX = player?.normX ?: 0.50f,
+                                        playerNormY = player?.normY ?: 0.56f
                                     )
                                     wv.evaluateJavascript(
                                         KahootDomScripts.dispatchMovementKeysJs(visionFrame.steeringDx, visionFrame.steeringDy),
@@ -821,6 +898,10 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
                 }
             }
 
+            // Záložní čtení přímo z HTML5 <canvas> (funguje i při úplném přepnutí na pozadí bez PiP!)
+            val canvasFallback = captureCanvasViaJs(webView)
+            if (canvasFallback != null) return@withContext canvasFallback
+
             try {
                 val bmp = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
                 val canvas = Canvas(bmp)
@@ -831,6 +912,18 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
                 null
             }
         }
+
+    private suspend fun captureCanvasViaJs(webView: WebView): Bitmap? {
+        val raw = evalJs(webView, KahootDomScripts.CAPTURE_CANVAS_DATA_URL_JS) ?: return null
+        val decodedUrl = decodeJsStringResult(raw) ?: return null
+        if (!decodedUrl.startsWith("data:image/")) return null
+        val commaIdx = decodedUrl.indexOf(',')
+        if (commaIdx <= 0) return null
+        return runCatching {
+            val bytes = Base64.decode(decodedUrl.substring(commaIdx + 1), Base64.DEFAULT)
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+        }.getOrNull()
+    }
 
     private suspend fun requestPixelCopy(
         window: android.view.Window,
@@ -886,6 +979,15 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
 
     private fun updateBanner(text: String) {
         _uiState.update { it.copy(statusBannerCz = text) }
+        if (_uiState.value.isRunning) {
+            val acc = _uiState.value.accuracy
+            val nick = _config.value.nickname.ifBlank { "AI" }
+            KahootKeepAliveService.startOrUpdate(
+                getApplication(),
+                "Korect Asistent ($nick) • ✓${acc.actualCorrect} ✗${acc.actualWrong}",
+                text
+            )
+        }
     }
 
     private fun addLog(title: String, detail: String, severity: LogSeverity) {
@@ -923,5 +1025,6 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
         domLoopJob?.cancel()
         minigameLoopJob?.cancel()
         touchInjector.releaseAll(webViewRef?.get())
+        KahootKeepAliveService.stop(getApplication())
     }
 }

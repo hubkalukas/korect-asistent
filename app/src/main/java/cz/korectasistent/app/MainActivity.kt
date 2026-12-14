@@ -1,9 +1,14 @@
 package cz.korectasistent.app
 
+import android.app.PictureInPictureParams
+import android.content.res.Configuration
+import android.os.Build
 import android.os.Bundle
+import android.util.Rational
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.viewModels
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -22,11 +27,12 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.compose.ui.unit.dp
 import cz.korectasistent.app.engine.KahootBotController
 import cz.korectasistent.app.model.KahootGameMode
 import cz.korectasistent.app.ui.screens.PlayScreen
@@ -40,6 +46,10 @@ import cz.korectasistent.app.ui.theme.SlateSurface
 import cz.korectasistent.app.ui.theme.SlateTextSecondary
 
 class MainActivity : ComponentActivity() {
+
+    private val botController: KahootBotController by viewModels()
+    private val inPipModeState = mutableStateOf(false)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -53,6 +63,9 @@ class MainActivity : ComponentActivity() {
         setContent {
             KorectAsistentTheme {
                 KorectAsistentRoot(
+                    controller = botController,
+                    isInPipMode = inPipModeState.value,
+                    onRequestEnterPip = { enterFloatingPip() },
                     initialTestMode = autoTestMode,
                     initialTestTarget = autoTestTarget,
                     initialInspectUrl = inspectUrl
@@ -60,14 +73,44 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    /**
+     * Když běží AI hra a uživatel přepne na plochu / do Chromu (hrát za jiný profil),
+     * automaticky se přepneme do plovoucího Picture-in-Picture okna!
+     * Díky tomu zůstane WebView i GPU PixelCopy aktivní na 100 % a AI dál sama kliká i chodí!
+     */
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (botController.uiState.value.isRunning) {
+            enterFloatingPip()
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        inPipModeState.value = isInPictureInPictureMode
+    }
+
+    private fun enterFloatingPip() {
+        runCatching {
+            val builder = PictureInPictureParams.Builder()
+                .setAspectRatio(Rational(9, 16))
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                builder.setAutoEnterEnabled(botController.uiState.value.isRunning)
+            }
+            enterPictureInPictureMode(builder.build())
+        }
+    }
 }
 
 @Composable
 private fun KorectAsistentRoot(
+    controller: KahootBotController,
+    isInPipMode: Boolean,
+    onRequestEnterPip: () -> Unit,
     initialTestMode: String? = null,
     initialTestTarget: Int = 80,
-    initialInspectUrl: String? = null,
-    controller: KahootBotController = viewModel()
+    initialInspectUrl: String? = null
 ) {
     val config by controller.config.collectAsState()
     val uiState by controller.uiState.collectAsState()
@@ -88,8 +131,7 @@ private fun KorectAsistentRoot(
     Scaffold(
         containerColor = SlateBackground,
         bottomBar = {
-            // Během aktivní hry schováme spodní lištu, aby měl Kahoot WebView maximum místa
-            if (!uiState.isRunning) {
+            if (!uiState.isRunning && !isInPipMode) {
                 NavigationBar(containerColor = SlateSurface) {
                     NavigationBarItem(
                         selected = currentTab == 0,
@@ -137,13 +179,15 @@ private fun KorectAsistentRoot(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding)
+                .padding(if (isInPipMode) androidx.compose.foundation.layout.PaddingValues(0.dp) else innerPadding)
         ) {
             when (currentTab) {
                 0 -> PlayScreen(
                     controller = controller,
                     config = config,
                     uiState = uiState,
+                    isInPipMode = isInPipMode,
+                    onRequestEnterPip = onRequestEnterPip,
                     onNavigateToSettings = { currentTab = 2 }
                 )
                 1 -> SimulatorScreen(

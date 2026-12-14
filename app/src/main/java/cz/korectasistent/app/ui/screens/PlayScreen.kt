@@ -31,6 +31,7 @@ import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.GpsFixed
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.WarningAmber
@@ -99,13 +100,17 @@ fun PlayScreen(
     controller: KahootBotController,
     config: SessionConfig,
     uiState: BotUiState,
+    isInPipMode: Boolean = false,
+    onRequestEnterPip: () -> Unit = {},
     onNavigateToSettings: () -> Unit
 ) {
     if (uiState.isRunning) {
         LiveKahootRunnerView(
             controller = controller,
             config = config,
-            uiState = uiState
+            uiState = uiState,
+            isInPipMode = isInPipMode,
+            onRequestEnterPip = onRequestEnterPip
         )
     } else {
         SetupGameView(
@@ -518,7 +523,9 @@ private fun SetupGameView(
 private fun LiveKahootRunnerView(
     controller: KahootBotController,
     config: SessionConfig,
-    uiState: BotUiState
+    uiState: BotUiState,
+    isInPipMode: Boolean,
+    onRequestEnterPip: () -> Unit
 ) {
     var showLogDrawer by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
@@ -530,6 +537,21 @@ private fun LiveKahootRunnerView(
             .fillMaxSize()
             .background(SlateBackground)
     ) {
+        // V Picture-in-Picture režimu (když uživatel hraje v jiné appce za jiný profil)
+        // skryjeme velký HUD a necháme jen super-kompaktní 1-řádkový pruh + plný WebView!
+        if (isInPipMode) {
+            Surface(color = SlateSurface, modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    text = "AI ✓${acc.actualCorrect} ✗${acc.actualWrong} • ${uiState.phase.labelCz}",
+                    color = EmeraldSuccess,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
+                )
+            }
+        } else {
         // Kompaktní horní HUD lišta
         Surface(
             color = SlateSurface,
@@ -581,10 +603,20 @@ private fun LiveKahootRunnerView(
                         }
                     }
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                        IconButton(
+                            onClick = onRequestEnterPip,
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.PictureInPictureAlt,
+                                contentDescription = "Plovoucí okno (PiP)",
+                                tint = IndigoLight
+                            )
+                        }
                         IconButton(
                             onClick = { controller.togglePause() },
-                            modifier = Modifier.size(36.dp)
+                            modifier = Modifier.size(34.dp)
                         ) {
                             Icon(
                                 imageVector = if (uiState.isPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
@@ -596,7 +628,7 @@ private fun LiveKahootRunnerView(
                             onClick = {
                                 controller.updateConfig { it.copy(showCvOverlay = !it.showCvOverlay) }
                             },
-                            modifier = Modifier.size(36.dp)
+                            modifier = Modifier.size(34.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.Default.GpsFixed,
@@ -606,7 +638,7 @@ private fun LiveKahootRunnerView(
                         }
                         IconButton(
                             onClick = { showLogDrawer = !showLogDrawer },
-                            modifier = Modifier.size(36.dp)
+                            modifier = Modifier.size(34.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.AutoMirrored.Filled.ListAlt,
@@ -616,7 +648,7 @@ private fun LiveKahootRunnerView(
                         }
                         IconButton(
                             onClick = { controller.stopSession() },
-                            modifier = Modifier.size(36.dp)
+                            modifier = Modifier.size(34.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Stop,
@@ -693,6 +725,7 @@ private fun LiveKahootRunnerView(
             }
             HorizontalDivider(color = SlateBorder)
         }
+        } // end !isInPipMode
 
         // Samotný Kahoot WebView + živý CV zaměřovač zelené zóny
         KahootWebViewPane(
