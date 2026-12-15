@@ -1,5 +1,10 @@
 # Changelog — Korect Asistent
 
+## v2.1.0 (2026-12-15) — Úplný běh na pozadí, oprava PiP klikání a 2. API klíč pro Robot Run
+- **100% běh AI hráče úplně na pozadí (bez mini-okna!) (`BackgroundWebViewHost`):** Když přepneš do Chromu nebo Kahoot aplikace hrát za svůj vlastní profil, živý WebView AI bota se automaticky přesune do neviditelného plnohodnotného okna na pozadí (propouští všechny dotyky, nezastavuje WebSockety ani časovače, a díky WebGL `preserveDrawingBuffer` funguje i Robot Run CV v pozadí!).
+- **Oprava odpovídání v malém okně (PiP):** Sníženy limity rozměrů tlačítek (`16 × 8 px`), přidán spolehlivý dual-click (nativní `MotionEvent` + přímý React `__reactProps$.onClick` / PointerEvent + rychlé opakování po `950 ms`) a při čitelném textu z DOMu v malém PiP okně neposílá rozmazaný mini-snímek.
+- **Volitelný 2. Gemini API klíč pro AI bota v Robot Runu:** V záložce **Nastavení** lze uložit druhý zašifrovaný Gemini klíč. V Robot Runu (kde má každý profil jiné otázky současně) používá **AI Hráč** klíč č. 2 a tvůj **Rohový Overlay** klíč č. 1 — bez čekání a bez kolize limitů (s automatickým záložním přepnutím, kdyby jeden klíč selhal). V Klasickém módu dál běží jediný sdílený dotaz.
+
 ## v2.0.0 (2026-12-15) — Sloučení `Korect Asistent` + `cerect asstent 2` do jedné aplikace
 - **Vše v jedné aplikaci (všechny funkce zachovány):**
   - Záložka **AI Hráč**: autonomní Kahoot WebView hráč s nastavením přezdívky, cílové úspěšnosti (chyby až na konec), Robot Run CV (s halo filtrem proti vánočním dárkům), podporou na šířku (Landscape) a hraním na pozadí (PiP + Foreground Service).

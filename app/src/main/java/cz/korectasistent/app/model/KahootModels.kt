@@ -232,6 +232,9 @@ data class BotUiState(
     val lastError: String? = null,
     val hasApiKey: Boolean = false,
     val maskedApiKey: String = "",
+    val hasBotApiKey: Boolean = false,
+    val maskedBotApiKey: String = "",
+    val isRunningInHiddenBackground: Boolean = false,
     val learnedVerifiedCount: Int = 0,
     val learnedEliminatedMistakesCount: Int = 0
 )

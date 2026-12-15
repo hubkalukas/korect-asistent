@@ -502,10 +502,16 @@ class CornerOverlayService : Service() {
                     return@launch
                 }
 
-                // 4) Nová otázka -> 1 dotaz na Gemini API + uložení do sdíleného úložiště (a v Klasiku i pro bota!)
+                // 4) Nová otázka -> 1 dotaz na Gemini API (Rohový Overlay používá hlavní klíč č. 1; v Robot Runu bot používá klíč č. 2!)
                 val apiKey = vault.getApiKey().orEmpty()
                 vault.recordApiCall()
-                val result = geminiClient.analyzeScreenForOverlay(apiKey, bitmap)
+                var result = geminiClient.analyzeScreenForOverlay(apiKey, bitmap)
+                if (result.isFailure) {
+                    val backupKey = vault.getBotApiKey()
+                    if (!backupKey.isNullOrBlank() && backupKey != apiKey) {
+                        result = geminiClient.analyzeScreenForOverlay(backupKey, bitmap)
+                    }
+                }
 
                 result.onSuccess { answer ->
                     withContext(Dispatchers.Default) {

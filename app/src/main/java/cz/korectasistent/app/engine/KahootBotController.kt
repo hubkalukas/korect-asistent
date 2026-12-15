@@ -94,6 +94,8 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
         BotUiState(
             hasApiKey = vault.hasApiKey(),
             maskedApiKey = vault.getMaskedApiKey(),
+            hasBotApiKey = vault.hasBotApiKey(),
+            maskedBotApiKey = vault.getMaskedBotApiKey(),
             accuracy = accuracyPlanner.snapshot(),
             learnedVerifiedCount = mistakeMemory.stats().verifiedCorrectCount,
             learnedEliminatedMistakesCount = mistakeMemory.stats().eliminatedMistakesCount
@@ -144,13 +146,25 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
     fun saveApiKey(rawKey: String) {
         vault.saveApiKey(rawKey)
         refreshApiKeyState()
-        addLog("API klíč uložen", "Zašifrováno v Android Keystore.", LogSeverity.SUCCESS)
+        addLog("Hlavní API klíč uložen", "Zašifrováno v Android Keystore.", LogSeverity.SUCCESS)
     }
 
     fun clearApiKey() {
         vault.clearApiKey()
         refreshApiKeyState()
-        addLog("API klíč odstraněn", "Zadej nový klíč před spuštěním hry.", LogSeverity.WARNING)
+        addLog("Hlavní API klíč odstraněn", "Zadej nový klíč před spuštěním hry.", LogSeverity.WARNING)
+    }
+
+    fun saveBotApiKey(rawKey: String) {
+        vault.saveBotApiKey(rawKey)
+        refreshApiKeyState()
+        addLog("2. API klíč uložen (Robot Run)", "AI bot v Robot Runu pojede na vlastní klíč bez čekání na tvůj Overlay.", LogSeverity.SUCCESS)
+    }
+
+    fun clearBotApiKey() {
+        vault.clearBotApiKey()
+        refreshApiKeyState()
+        addLog("2. API klíč odstraněn", "AI bot i Overlay budou používat hlavní klíč č. 1.", LogSeverity.INFO)
     }
 
     suspend fun testApiKey(candidateKey: String? = null): Result<String> {
@@ -181,8 +195,35 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
         _uiState.update {
             it.copy(
                 hasApiKey = vault.hasApiKey(),
-                maskedApiKey = vault.getMaskedApiKey()
+                maskedApiKey = vault.getMaskedApiKey(),
+                hasBotApiKey = vault.hasBotApiKey(),
+                maskedBotApiKey = vault.getMaskedBotApiKey()
             )
+        }
+    }
+
+    /**
+     * Přesune běžícího AI bota do neviditelného plnohodnotného okna na pozadí (bez mini-okna),
+     * takže uživatel může v klidu hrát vlastní Kahoot na celé obrazovce.
+     */
+    fun moveToHiddenBackgroundIfPossible(): Boolean {
+        if (!_uiState.value.isRunning || !vault.isFullBackgroundModeEnabled()) return false
+        val moved = BackgroundWebViewHost.moveToHiddenBackgroundWindow(getApplication())
+        if (moved) {
+            BackgroundWebViewHost.currentWebView()?.let { attachWebView(it) }
+            _uiState.update { it.copy(isRunningInHiddenBackground = true) }
+            addLog(
+                "Běh úplně na pozadí aktivní",
+                "AI bot pokračuje v plném rozlišení na pozadí bez mini-okna — můžeš hrát svůj profil.",
+                LogSeverity.INFO
+            )
+        }
+        return moved
+    }
+
+    fun onActivityReturnedToForeground() {
+        if (BackgroundWebViewHost.isAttachedToHiddenBackground) {
+            _uiState.update { it.copy(isRunningInHiddenBackground = false) }
         }
     }
 
@@ -244,11 +285,9 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
         )
         viewModelScope.launch(Dispatchers.Main) {
             delay(150)
-            webViewRef?.get()?.let { wv ->
-                wv.onResume()
-                wv.resumeTimers()
-                wv.loadUrl(startUrl)
-            }
+            val wv = webViewRef?.get() ?: BackgroundWebViewHost.getOrCreateWebView(getApplication())
+            attachWebView(wv)
+            BackgroundWebViewHost.forceLoadUrl(getApplication(), startUrl)
         }
 
         startDomMonitorLoop()
@@ -277,13 +316,15 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
         domLoopJob?.cancel()
         domLoopJob = null
         stopMinigameLoop()
-        touchInjector.releaseAll(webViewRef?.get())
+        touchInjector.releaseAll(webViewRef?.get() ?: BackgroundWebViewHost.currentWebView())
+        BackgroundWebViewHost.clearSession()
         KahootKeepAliveService.stop(getApplication())
         SharedQuizCoordinator.updateBotSessionState(running = false, mode = KahootGameMode.AUTO, phase = KahootPagePhase.UNKNOWN)
         _uiState.update {
             it.copy(
                 isRunning = false,
                 isPaused = false,
+                isRunningInHiddenBackground = false,
                 statusBannerCz = "Relace ukončena",
                 latestVisionFrame = null
             )
@@ -319,7 +360,7 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
         domLoopJob = viewModelScope.launch {
             while (isActive && _uiState.value.isRunning) {
                 if (!_uiState.value.isPaused) {
-                    val webView = webViewRef?.get()
+                    val webView = webViewRef?.get() ?: BackgroundWebViewHost.currentWebView()
                     if (webView != null) {
                         val snapshot = inspectDom(webView)
                         if (snapshot != null) {
@@ -427,18 +468,18 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
                 } else if (
                     !solvingInProgress &&
                     fingerprint == lastSolvedFingerprint &&
-                    retryCountForCurrentQuestion < 2 &&
+                    retryCountForCurrentQuestion < 3 &&
                     lastChosenIndices.isNotEmpty() &&
-                    now - lastSolvedAt >= 1650L
+                    now - lastSolvedAt >= 950L
                 ) {
-                    // Pokud otázka zůstala nekliknutá na obrazovce (animace / ztracený klik), zopakuj nativní dotyk!
+                    // Pokud otázka zůstala nekliknutá na obrazovce (PiP / pozadí / animace), zopakuj nativní dotyk + JS React click!
                     retryCountForCurrentQuestion++
                     lastSolvedAt = now
                     val isMulti = snap.questionType == QuestionType.MULTI_SELECT && snap.hasSubmitButton
-                    performReliableOptionClick(webView, snap, lastChosenIndices, isMulti)
+                    performReliableOptionClick(webView, snap, lastChosenIndices, isMulti, forceJsFallback = true)
                     addLog(
                         "Opakuji kliknutí (#$retryCountForCurrentQuestion)",
-                        "Nativní dotyk + JS pointer event na volbu ${lastChosenIndices.map { it + 1 }}",
+                        "Nativní dotyk + JS React click na volbu ${lastChosenIndices.map { it + 1 }}",
                         LogSeverity.WARNING
                     )
                 }
@@ -536,7 +577,6 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
         solvingInProgress = true
         lastSolvedFingerprint = fingerprint
         val cfg = _config.value
-        val apiKey = vault.getApiKey().orEmpty()
 
         try {
             val shouldMiss = accuracyPlanner.shouldIntentionallyMissCurrentQuestion(
@@ -560,6 +600,9 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
             val eliminatedLabels = mistakeMemory.getEliminatedWrongLabels(snap.questionText, optionTexts)
             val sharingEnabled = vault.isClassicSingleQuerySharingEnabled()
             val autoPushOverlay = vault.isAutoPushClassicToOverlayEnabled()
+            val isIndependentMode = !SharedQuizCoordinator.isClassicSharedMode(sharingEnabled)
+            val apiKey = vault.resolveApiKeyForBot(isIndependentMode)
+            val fallbackApiKey = vault.resolveFallbackApiKeyForBot(isIndependentMode)
 
             // 1) Nejprve ověř trvalé úložiště (Robot Run i Klasik -> 0 API dotazů!)
             // 2) V Klasickém módu ověř, zda Rohový Overlay tuto otázku právě vyřešil (1 dotaz celkem!)
@@ -590,9 +633,18 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
                 vault.recordApiCall()
                 didCallGeminiApi = true
 
-                // U reálného webového Kahootu VŽDY přilož GPU PixelCopy screenshot + vyloučené minulé chyby!
-                val screenshot = captureWebViewBitmap(webView, maxWidth = 760)
-                val result = geminiClient.solveQuestion(apiKey, snap, screenshot, eliminatedLabels)
+                // V malém PiP okně (< 300 px) nepřikládej rozmazaný mini-snímek, pokud máme čistý text otázky i možností z DOMu!
+                val hasFullDomText = snap.questionText.isNotBlank() &&
+                    snap.options.isNotEmpty() &&
+                    snap.options.all { it.text.isNotBlank() }
+                val shouldAttachScreenshot = snap.hasMedia || !hasFullDomText || webView.width >= 300
+                val screenshot = if (shouldAttachScreenshot) captureWebViewBitmap(webView, maxWidth = 760) else null
+
+                var result = geminiClient.solveQuestion(apiKey, snap, screenshot, eliminatedLabels)
+                if (result.isFailure && !fallbackApiKey.isNullOrBlank()) {
+                    // Pokud 2. klíč pro Robot Run selže (např. vyčerpaná kvóta), automaticky zkus hlavní klíč!
+                    result = geminiClient.solveQuestion(fallbackApiKey, snap, screenshot, eliminatedLabels)
+                }
                 screenshot?.recycle()
 
                 result.getOrElse { err ->
@@ -753,17 +805,19 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
         webView: WebView,
         snap: KahootDomSnapshot,
         chosenIndices: List<Int>,
-        isMultiSubmit: Boolean
+        isMultiSubmit: Boolean,
+        forceJsFallback: Boolean = false
     ) {
         var tappedNatively = false
+        val isCompactOrBg = webView.width < 320 || BackgroundWebViewHost.isAttachedToHiddenBackground
         withContext(Dispatchers.Main) {
             webView.onResume()
             webView.resumeTimers()
             for (idx in chosenIndices) {
                 val opt = snap.options.getOrNull(idx)
-                if (opt != null && opt.width > 0.02f && opt.height > 0.008f) {
-                    val cx = (opt.left + opt.width * 0.5f).coerceIn(0.05f, 0.95f)
-                    val cy = (opt.top + opt.height * 0.5f).coerceIn(0.08f, 0.94f)
+                if (opt != null && opt.width > 0.01f && opt.height > 0.005f) {
+                    val cx = (opt.left + opt.width * 0.5f).coerceIn(0.04f, 0.96f)
+                    val cy = (opt.top + opt.height * 0.5f).coerceIn(0.05f, 0.96f)
                     touchInjector.tapNormalized(webView, cx, cy)
                     tappedNatively = true
                     if (chosenIndices.size > 1) {
@@ -776,15 +830,18 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
             delay(200L)
             val sx = snap.submitButtonX
             val sy = snap.submitButtonY
-            if (sx != null && sy != null) {
+            if (sx != null && sy != null && !isCompactOrBg) {
                 withContext(Dispatchers.Main) {
-                    touchInjector.tapNormalized(webView, sx.coerceIn(0.08f, 0.92f), sy.coerceIn(0.10f, 0.94f))
+                    touchInjector.tapNormalized(webView, sx.coerceIn(0.06f, 0.94f), sy.coerceIn(0.08f, 0.96f))
                 }
             } else {
                 evalJs(webView, KahootDomScripts.clickAnswersJs(emptyList(), clickSubmit = true))
             }
-        } else if (!tappedNatively) {
-            evalJs(webView, KahootDomScripts.clickAnswersJs(chosenIndices, clickSubmit = false))
+        }
+        // V malém PiP okně, v neviditelném pozadí nebo při opakování kliku pošli i JS React + Pointer click!
+        if (!tappedNatively || forceJsFallback || isCompactOrBg) {
+            delay(80L)
+            evalJs(webView, KahootDomScripts.clickAnswersJs(chosenIndices, clickSubmit = isMultiSubmit))
         }
     }
 
@@ -809,7 +866,7 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
         minigameLoopJob = viewModelScope.launch {
             val currentArenaMode = activeArenaMode
             while (isActive && _uiState.value.isRunning && !_uiState.value.isPaused) {
-                val wv = webViewRef?.get() ?: break
+                val wv = webViewRef?.get() ?: BackgroundWebViewHost.currentWebView() ?: break
                 val frameBmp = captureWebViewBitmap(wv, maxWidth = 180)
                 if (frameBmp != null) {
                     val visionFrame = withContext(Dispatchers.Default) {
@@ -1131,7 +1188,8 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
         super.onCleared()
         domLoopJob?.cancel()
         minigameLoopJob?.cancel()
-        touchInjector.releaseAll(webViewRef?.get())
+        touchInjector.releaseAll(webViewRef?.get() ?: BackgroundWebViewHost.currentWebView())
+        BackgroundWebViewHost.releaseHiddenBackgroundWindow()
         KahootKeepAliveService.stop(getApplication())
         SharedQuizCoordinator.updateBotSessionState(running = false, mode = KahootGameMode.AUTO, phase = KahootPagePhase.UNKNOWN)
     }

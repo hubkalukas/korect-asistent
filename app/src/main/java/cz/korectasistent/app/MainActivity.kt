@@ -7,6 +7,7 @@ import android.content.res.Configuration
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.util.Rational
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -84,14 +85,34 @@ class MainActivity : ComponentActivity() {
         mediaProjectionLauncher.launch(mgr.createScreenCaptureIntent())
     }
 
+    override fun onResume() {
+        super.onResume()
+        botController.onActivityReturnedToForeground()
+    }
+
     /**
-     * Když běží AI hra a uživatel přepne na plochu / do Chromu (hrát za jiný profil s Rohovým Overlayem),
-     * automaticky se přepneme do plovoucího Picture-in-Picture okna!
+     * Když běží AI hra a uživatel přepne na plochu / do Chromu / do Kahootu (hrát za svůj vlastní profil):
+     * 1) Pokud je zapnutý „Běh úplně na pozadí“ a aplikace má oprávnění Přes aplikace, přesune živý WebView
+     *    do neviditelného plnohodnotného okna na pozadí (bez mini-okna!) — uživatel hraje na celé obrazovce.
+     * 2) Jinak se přepne do plovoucího Picture-in-Picture mini-okna (nyní s opraveným dual-clickem!).
      */
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
         if (botController.uiState.value.isRunning) {
-            enterFloatingPip()
+            if (botController.vault.isFullBackgroundModeEnabled() && Settings.canDrawOverlays(this)) {
+                botController.moveToHiddenBackgroundIfPossible()
+            } else {
+                enterFloatingPip()
+            }
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (botController.uiState.value.isRunning && !isInPictureInPictureMode && !isChangingConfigurations) {
+            if (botController.vault.isFullBackgroundModeEnabled() && Settings.canDrawOverlays(this)) {
+                botController.moveToHiddenBackgroundIfPossible()
+            }
         }
     }
 

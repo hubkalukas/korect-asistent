@@ -32,11 +32,71 @@ class SecureKeyVault(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     fun hasApiKey(): Boolean = !getApiKey().isNullOrBlank()
+    fun hasBotApiKey(): Boolean = !getBotApiKey().isNullOrBlank()
 
     fun saveApiKey(rawKey: String) {
+        saveEncryptedKey(rawKey, KEY_API_CIPHERTEXT, KEY_API_MASKED)
+    }
+
+    fun getApiKey(): String? = readEncryptedKey(KEY_API_CIPHERTEXT)
+
+    fun getMaskedApiKey(): String = prefs.getString(KEY_API_MASKED, "") ?: ""
+
+    fun clearApiKey() {
+        prefs.edit()
+            .remove(KEY_API_CIPHERTEXT)
+            .remove(KEY_API_MASKED)
+            .apply()
+    }
+
+    /**
+     * Volitelný 2. Gemini API klíč (zašifrovaný stejným AES-256-GCM klíčem):
+     * V Robot Runu (kde má každý profil jiné otázky současně) používá AI Hráč (bot) tento vlastní klíč,
+     * zatímco tvůj Rohový Overlay používá hlavní klíč č. 1 — takže na sebe nikdy nečekají!
+     */
+    fun saveBotApiKey(rawKey: String) {
+        saveEncryptedKey(rawKey, KEY_BOT_API_CIPHERTEXT, KEY_BOT_API_MASKED)
+    }
+
+    fun getBotApiKey(): String? = readEncryptedKey(KEY_BOT_API_CIPHERTEXT)
+
+    fun getMaskedBotApiKey(): String = prefs.getString(KEY_BOT_API_MASKED, "") ?: ""
+
+    fun clearBotApiKey() {
+        prefs.edit()
+            .remove(KEY_BOT_API_CIPHERTEXT)
+            .remove(KEY_BOT_API_MASKED)
+            .apply()
+    }
+
+    /**
+     * Vrátí správný API klíč pro AI bota:
+     * - V Robot Runu / nezávislých minihrách preferuje volitelný 2. klíč (pokud je uložen), jinak hlavní klíč.
+     * - V Klasickém módu používá hlavní klíč č. 1 (protože se sdílí jediný dotaz).
+     */
+    fun resolveApiKeyForBot(isIndependentMode: Boolean): String {
+        if (isIndependentMode) {
+            val botKey = getBotApiKey()
+            if (!botKey.isNullOrBlank()) return botKey
+        }
+        return getApiKey().orEmpty()
+    }
+
+    fun resolveFallbackApiKeyForBot(isIndependentMode: Boolean): String? {
+        if (isIndependentMode) {
+            val botKey = getBotApiKey()
+            val primaryKey = getApiKey()
+            if (!botKey.isNullOrBlank() && !primaryKey.isNullOrBlank() && botKey != primaryKey) {
+                return primaryKey
+            }
+        }
+        return null
+    }
+
+    private fun saveEncryptedKey(rawKey: String, cipherPrefKey: String, maskPrefKey: String) {
         val cleaned = rawKey.trim()
         if (cleaned.isEmpty()) {
-            clearApiKey()
+            prefs.edit().remove(cipherPrefKey).remove(maskPrefKey).apply()
             return
         }
         val secretKey = getOrCreateSecretKey()
@@ -52,13 +112,13 @@ class SecureKeyVault(context: Context) {
         val encoded = Base64.encodeToString(combined, Base64.NO_WRAP)
         val masked = maskKey(cleaned)
         prefs.edit()
-            .putString(KEY_API_CIPHERTEXT, encoded)
-            .putString(KEY_API_MASKED, masked)
+            .putString(cipherPrefKey, encoded)
+            .putString(maskPrefKey, masked)
             .apply()
     }
 
-    fun getApiKey(): String? {
-        val encoded = prefs.getString(KEY_API_CIPHERTEXT, null) ?: return null
+    private fun readEncryptedKey(cipherPrefKey: String): String? {
+        val encoded = prefs.getString(cipherPrefKey, null) ?: return null
         return try {
             val combined = Base64.decode(encoded, Base64.NO_WRAP)
             if (combined.size <= GCM_IV_LENGTH) return null
@@ -72,15 +132,6 @@ class SecureKeyVault(context: Context) {
         } catch (_: Exception) {
             null
         }
-    }
-
-    fun getMaskedApiKey(): String = prefs.getString(KEY_API_MASKED, "") ?: ""
-
-    fun clearApiKey() {
-        prefs.edit()
-            .remove(KEY_API_CIPHERTEXT)
-            .remove(KEY_API_MASKED)
-            .apply()
     }
 
     fun getLastNickname(): String = prefs.getString(KEY_LAST_NICKNAME, "") ?: ""
@@ -167,6 +218,11 @@ class SecureKeyVault(context: Context) {
     fun isAutoPushClassicToOverlayEnabled(): Boolean = prefs.getBoolean(KEY_AUTO_PUSH_CLASSIC, true)
     fun saveAutoPushClassicToOverlayEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_AUTO_PUSH_CLASSIC, enabled).apply()
+    }
+
+    fun isFullBackgroundModeEnabled(): Boolean = prefs.getBoolean(KEY_FULL_BACKGROUND_MODE, true)
+    fun saveFullBackgroundModeEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_FULL_BACKGROUND_MODE, enabled).apply()
     }
 
     fun recordApiCall() {
@@ -318,6 +374,9 @@ class SecureKeyVault(context: Context) {
 
         private const val KEY_API_CIPHERTEXT = "api_ciphertext"
         private const val KEY_API_MASKED = "api_masked"
+        private const val KEY_BOT_API_CIPHERTEXT = "bot_api_ciphertext"
+        private const val KEY_BOT_API_MASKED = "bot_api_masked"
+        private const val KEY_FULL_BACKGROUND_MODE = "full_background_mode"
         private const val KEY_LAST_NICKNAME = "last_nickname"
         private const val KEY_DEFAULT_TARGET = "default_target_percent"
         private const val KEY_DEFAULT_SPEED = "default_speed"

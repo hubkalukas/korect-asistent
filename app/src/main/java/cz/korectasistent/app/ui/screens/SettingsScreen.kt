@@ -71,6 +71,12 @@ fun SettingsScreen(
     var testMessage by remember { mutableStateOf<String?>(null) }
     var testSuccess by remember { mutableStateOf(false) }
 
+    var botKeyInput by remember { mutableStateOf("") }
+    var testingBotKey by remember { mutableStateOf(false) }
+    var botTestMessage by remember { mutableStateOf<String?>(null) }
+    var botTestSuccess by remember { mutableStateOf(false) }
+    var fullBgMode by remember { mutableStateOf(controller.vault.isFullBackgroundModeEnabled()) }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -101,7 +107,7 @@ fun SettingsScreen(
                 ) {
                     Icon(Icons.Default.Shield, contentDescription = null, tint = EmeraldSuccess)
                     Text(
-                        text = "Google Gemini API klíč (Android Keystore)",
+                        text = "1. Hlavní Gemini API klíč (Tvůj Overlay + Klasik)",
                         style = MaterialTheme.typography.titleMedium,
                         color = Color.White
                     )
@@ -219,6 +225,142 @@ fun SettingsScreen(
             }
         }
 
+        // Karta 1B: Volitelný 2. Gemini API klíč pro AI Hráče v Robot Runu
+        Card(
+            colors = CardDefaults.cardColors(containerColor = SlateSurface),
+            border = BorderStroke(1.dp, SlateBorder),
+            shape = RoundedCornerShape(18.dp)
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(Icons.Default.Key, contentDescription = null, tint = IndigoLight)
+                    Text(
+                        text = "2. API klíč pro AI bota v Robot Runu (volitelný)",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = Color.White
+                    )
+                }
+
+                Text(
+                    text = "V Robot Runu dostává každý hráč jiné otázky současně. Když sem zadáš druhý vlastní Gemini klíč, AI bot pojede na něj a tvůj Rohový Overlay na klíč č. 1 — bez čekání a bez kolize limitů! (V Klasiku se vždy používá jen 1 společný dotaz.)",
+                    color = SlateTextSecondary,
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp
+                )
+
+                if (uiState.hasBotApiKey) {
+                    Surface(
+                        color = EmeraldSuccess.copy(alpha = 0.14f),
+                        border = BorderStroke(1.dp, EmeraldSuccess.copy(alpha = 0.4f)),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(Icons.Default.CheckCircle, contentDescription = null, tint = EmeraldSuccess, modifier = Modifier.size(18.dp))
+                            Text(
+                                text = "2. klíč pro Robot Run uložen (${uiState.maskedBotApiKey})",
+                                color = EmeraldSuccess,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 13.sp
+                            )
+                        }
+                    }
+                }
+
+                OutlinedTextField(
+                    value = botKeyInput,
+                    onValueChange = { botKeyInput = it },
+                    label = { Text(if (uiState.hasBotApiKey) "Nahradit 2. API klíč" else "Vlož volitelný 2. API klíč pro bota") },
+                    placeholder = { Text("AIzaSy… (volitelné)") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    singleLine = true,
+                    leadingIcon = { Icon(Icons.Default.Key, contentDescription = null) },
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = {
+                            if (botKeyInput.isNotBlank()) {
+                                controller.saveBotApiKey(botKeyInput)
+                                botKeyInput = ""
+                                botTestMessage = "2. API klíč zašifrován a uložen pro AI bota v Robot Runu."
+                                botTestSuccess = true
+                            }
+                        },
+                        enabled = botKeyInput.isNotBlank(),
+                        modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.buttonColors(containerColor = IndigoPrimary)
+                    ) {
+                        Text("Uložit 2. klíč")
+                    }
+
+                    OutlinedButton(
+                        onClick = {
+                            testingBotKey = true
+                            botTestMessage = null
+                            scope.launch {
+                                val keyToTest = botKeyInput.takeIf { it.isNotBlank() } ?: controller.vault.getBotApiKey()
+                                val res = controller.testApiKey(keyToTest)
+                                testingBotKey = false
+                                res.onSuccess { msg ->
+                                    botTestSuccess = true
+                                    botTestMessage = msg
+                                }.onFailure { err ->
+                                    botTestSuccess = false
+                                    botTestMessage = err.message ?: "Test 2. klíče selhal"
+                                }
+                            }
+                        },
+                        enabled = !testingBotKey && (botKeyInput.isNotBlank() || uiState.hasBotApiKey),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        if (testingBotKey) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        } else {
+                            Text("Otestovat")
+                        }
+                    }
+                }
+
+                if (uiState.hasBotApiKey) {
+                    OutlinedButton(
+                        onClick = {
+                            controller.clearBotApiKey()
+                            botTestMessage = null
+                        },
+                        border = BorderStroke(1.dp, CoralRed.copy(alpha = 0.5f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.DeleteOutline, contentDescription = null, tint = CoralRed, modifier = Modifier.size(18.dp))
+                        Text(" Odstranit 2. klíč (použít jen hlavní)", color = CoralRed)
+                    }
+                }
+
+                if (!botTestMessage.isNullOrBlank()) {
+                    Text(
+                        text = botTestMessage!!,
+                        color = if (botTestSuccess) EmeraldSuccess else CoralRed,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+        }
+
         // Karta 2: Modelový failover pool (stejný jako cerect asstent 2)
         Card(
             colors = CardDefaults.cardColors(containerColor = SlateSurface),
@@ -314,6 +456,27 @@ fun SettingsScreen(
                     style = MaterialTheme.typography.titleMedium,
                     color = Color.White
                 )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                        Text("Běh úplně na pozadí (bez mini-okna)", color = Color.White, fontSize = 14.sp)
+                        Text(
+                            "Při přepnutí na jiný profil (Chrome / Kahoot) poběží AI bot plně na pozadí v neviditelné plné velikosti místo malého PiP okénka. Vyžaduje oprávnění ‚Přes aplikace‘.",
+                            color = SlateTextSecondary,
+                            fontSize = 12.sp
+                        )
+                    }
+                    Switch(
+                        checked = fullBgMode,
+                        onCheckedChange = { enabled ->
+                            fullBgMode = enabled
+                            controller.vault.saveFullBackgroundModeEnabled(enabled)
+                        }
+                    )
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,

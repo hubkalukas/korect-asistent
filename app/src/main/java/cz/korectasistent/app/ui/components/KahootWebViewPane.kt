@@ -1,14 +1,9 @@
 package cz.korectasistent.app.ui.components
 
 import android.annotation.SuppressLint
-import android.graphics.Color as AndroidColor
 import android.view.ViewGroup
-import android.webkit.CookieManager
-import android.webkit.WebChromeClient
-import android.webkit.WebSettings
 import android.webkit.WebView
-import android.webkit.WebViewClient
-import cz.korectasistent.app.BuildConfig
+import android.widget.FrameLayout
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -34,7 +29,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import cz.korectasistent.app.engine.KahootDomScripts
+import cz.korectasistent.app.engine.BackgroundWebViewHost
 import cz.korectasistent.app.model.MinigameVisionFrame
 
 @SuppressLint("SetJavaScriptEnabled")
@@ -46,14 +41,19 @@ fun KahootWebViewPane(
     onWebViewAttached: (WebView?) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val webViewHolder = remember { mutableStateOf<WebView?>(null) }
+    val containerHolder = remember { mutableStateOf<FrameLayout?>(null) }
     val lifecycleOwner = LocalLifecycleOwner.current
 
-    // Udržuje WebView JS časovače i WebSocket 100% aktivní i při přepnutí do pozadí / na jiný profil!
+    // Při návratu do popředí plynule přenese živý WebView zpět z neviditelného pozadí do obrazovky
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP || event == Lifecycle.Event.ON_RESUME) {
-                webViewHolder.value?.let { wv ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                containerHolder.value?.let { container ->
+                    val wv = BackgroundWebViewHost.attachToForegroundContainer(container, container.context)
+                    onWebViewAttached(wv)
+                }
+            } else if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
+                BackgroundWebViewHost.currentWebView()?.let { wv ->
                     wv.onResume()
                     wv.resumeTimers()
                 }
@@ -62,7 +62,10 @@ fun KahootWebViewPane(
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
-            onWebViewAttached(null)
+            // Pokud běží v neviditelném pozadí, neodpojujeme WebView z controlleru!
+            if (!BackgroundWebViewHost.isAttachedToHiddenBackground) {
+                BackgroundWebViewHost.detachForegroundOnly()
+            }
         }
     }
 
@@ -70,47 +73,27 @@ fun KahootWebViewPane(
         AndroidView(
             modifier = Modifier.fillMaxSize(),
             factory = { ctx ->
-                WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG)
-                WebView(ctx).apply {
+                FrameLayout(ctx).apply {
                     layoutParams = ViewGroup.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.MATCH_PARENT
                     )
-                    setBackgroundColor(AndroidColor.parseColor("#0F172A"))
-                    settings.apply {
-                        javaScriptEnabled = true
-                        domStorageEnabled = true
-                        mediaPlaybackRequiresUserGesture = false
-                        useWideViewPort = true
-                        loadWithOverviewMode = true
-                        mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-                        cacheMode = WebSettings.LOAD_DEFAULT
-                        // Moderní Chrome Mobile UA pro plnou kompatibilitu s Kahoot WebGL minihrami
-                        userAgentString =
-                            "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
-                    }
-                    val wv = this
-                    CookieManager.getInstance().apply {
-                        setAcceptCookie(true)
-                        setAcceptThirdPartyCookies(wv, true)
-                    }
-                    webChromeClient = WebChromeClient()
-                    webViewClient = object : WebViewClient() {
-                        override fun onPageFinished(view: WebView?, url: String?) {
-                            super.onPageFinished(view, url)
-                            view?.evaluateJavascript(KahootDomScripts.DISMISS_COOKIES_JS, null)
-                        }
-                    }
-                    webViewHolder.value = this
-                    onWebViewAttached(this)
+                    val wv = BackgroundWebViewHost.attachToForegroundContainer(this, ctx)
+                    containerHolder.value = this
+                    onWebViewAttached(wv)
                     if (initialUrl.isNotBlank()) {
-                        loadUrl(initialUrl)
+                        BackgroundWebViewHost.loadUrlIfNeeded(ctx, initialUrl)
                     }
                 }
             },
-            update = { webView ->
-                webViewHolder.value = webView
-                onWebViewAttached(webView)
+            update = { container ->
+                containerHolder.value = container
+                if (!BackgroundWebViewHost.isAttachedToHiddenBackground && container.childCount == 0) {
+                    val wv = BackgroundWebViewHost.attachToForegroundContainer(container, container.context)
+                    onWebViewAttached(wv)
+                } else {
+                    onWebViewAttached(BackgroundWebViewHost.currentWebView())
+                }
             }
         )
 

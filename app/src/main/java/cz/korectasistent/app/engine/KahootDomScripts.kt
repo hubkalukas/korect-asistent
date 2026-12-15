@@ -10,6 +10,27 @@ import org.json.JSONObject
  */
 object KahootDomScripts {
 
+    /**
+     * Vynutí `preserveDrawingBuffer: true` na WebGL/PixiJS canvasu Kahoot Robot Runu,
+     * aby bylo možné číst živé pixely arény přes `toDataURL` i při úplném běhu na pozadí!
+     */
+    val PRESERVE_WEBGL_BUFFER_JS = """
+        (function() {
+            try {
+                if (window.__KA_WEBGL_HOOKED__) return true;
+                window.__KA_WEBGL_HOOKED__ = true;
+                const orig = HTMLCanvasElement.prototype.getContext;
+                HTMLCanvasElement.prototype.getContext = function(type, attrs) {
+                    if (type === 'webgl' || type === 'webgl2' || type === 'experimental-webgl') {
+                        attrs = Object.assign({}, attrs || {}, { preserveDrawingBuffer: true });
+                    }
+                    return orig.call(this, type, attrs);
+                };
+            } catch (e) {}
+            return true;
+        })();
+    """.trimIndent()
+
     val DISMISS_COOKIES_JS = """
         (function() {
             try {
@@ -81,18 +102,18 @@ object KahootDomScripts {
                     for (const el of list) {
                         if (!isVisible(el)) continue;
                         const r = el.getBoundingClientRect();
-                        // V režimu na šířku (landscape) jsou tlačítka odpovědí na mobilu nižší (18–28 px)!
-                        if (r.width < 32 || r.height < 14) continue;
+                        // Funguje i v malém PiP okně (140 dp) i v režimu na šířku (Landscape)!
+                        if (r.width < 16 || r.height < 8) continue;
                         const dup = out.some(prev => {
                             const pr = prev.getBoundingClientRect();
-                            return Math.abs(pr.left - r.left) < 10 && Math.abs(pr.top - r.top) < 10;
+                            return Math.abs(pr.left - r.left) < 6 && Math.abs(pr.top - r.top) < 6;
                         });
                         if (!dup) out.push(el);
                     }
                     out.sort((a, b) => {
                         const ra = a.getBoundingClientRect();
                         const rb = b.getBoundingClientRect();
-                        if (Math.abs(ra.top - rb.top) > 12) return ra.top - rb.top;
+                        if (Math.abs(ra.top - rb.top) > 6) return ra.top - rb.top;
                         return ra.left - rb.left;
                     });
                     return out;
@@ -109,7 +130,7 @@ object KahootDomScripts {
                     const candidateButtons = dedupeAndSortButtons(Array.from(document.querySelectorAll('button, [role="button"]')).filter(b => {
                         if (!isVisible(b) || !isAnswerEnabled(b)) return false;
                         const r = b.getBoundingClientRect();
-                        return r.width >= vw * 0.25 && r.height >= 16 && r.top >= vh * 0.20 && r.bottom <= vh * 0.98;
+                        return r.width >= vw * 0.22 && r.height >= 10 && r.top >= vh * 0.18 && r.bottom <= vh * 0.99;
                     }));
                     if (candidateButtons.length >= 2 && candidateButtons.length <= 4) {
                         const hasQuizColors = candidateButtons.some(b => {
@@ -493,18 +514,25 @@ object KahootDomScripts {
                     const s = window.getComputedStyle(el);
                     if (s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity || '1') < 0.05) return false;
                     const r = el.getBoundingClientRect();
-                    return r.width > 32 && r.height > 14;
+                    return r.width >= 16 && r.height >= 8;
                 };
                 const fireFullClick = (el) => {
                     const r = el.getBoundingClientRect();
                     const cx = r.left + r.width * 0.5;
                     const cy = r.top + r.height * 0.5;
                     const opts = { bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy, button: 0, buttons: 1 };
+                    try { el.focus(); } catch (e) {}
                     try { el.dispatchEvent(new PointerEvent('pointerdown', Object.assign({ pointerId: 1, pointerType: 'touch', isPrimary: true }, opts))); } catch (e) {}
                     try { el.dispatchEvent(new MouseEvent('mousedown', opts)); } catch (e) {}
                     try { el.dispatchEvent(new PointerEvent('pointerup', Object.assign({ pointerId: 1, pointerType: 'touch', isPrimary: true }, opts))); } catch (e) {}
                     try { el.dispatchEvent(new MouseEvent('mouseup', opts)); } catch (e) {}
                     try { el.dispatchEvent(new MouseEvent('click', opts)); } catch (e) {}
+                    try {
+                        const reactKey = Object.keys(el).find(k => k.startsWith('__reactProps$') || k.startsWith('__reactEventHandlers$'));
+                        if (reactKey && el[reactKey] && typeof el[reactKey].onClick === 'function') {
+                            el[reactKey].onClick({ preventDefault: () => {}, stopPropagation: () => {}, target: el, currentTarget: el, nativeEvent: { isTrusted: true } });
+                        }
+                    } catch (e) {}
                     try { el.click(); } catch (e) {}
                 };
                 let nodes = Array.from(document.querySelectorAll(
@@ -516,13 +544,13 @@ object KahootDomScripts {
                     nodes = Array.from(document.querySelectorAll('button, [role="button"]')).filter(b => {
                         if (!isVis(b)) return false;
                         const r = b.getBoundingClientRect();
-                        return r.width >= vw * 0.25 && r.height >= 16 && r.top >= vh * 0.20 && r.bottom <= vh * 0.98;
+                        return r.width >= vw * 0.22 && r.height >= 10 && r.top >= vh * 0.18 && r.bottom <= vh * 0.99;
                     });
                 }
                 nodes.sort((a, b) => {
                     const ra = a.getBoundingClientRect();
                     const rb = b.getBoundingClientRect();
-                    if (Math.abs(ra.top - rb.top) > 12) return ra.top - rb.top;
+                    if (Math.abs(ra.top - rb.top) > 6) return ra.top - rb.top;
                     return ra.left - rb.left;
                 });
                 const picks = [$arr];

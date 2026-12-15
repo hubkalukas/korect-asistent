@@ -23,8 +23,11 @@ Nativní **Android (Kotlin + Jetpack Compose)** aplikace spojující autonomníh
   - V Klasik módu sdílí **AI Hráč** a **Rohový Overlay** tentýž jediný Gemini API dotaz (včetně čekání na probíhající dotaz a volitelného automatického rozsvícení rohu).
 - **Robot Run — každý profil zvlášť nebo z úložiště (0 API):**
   - V Robot Runu se profily nemíchají; AI Hráč využívá perzistentní `MistakeMemory` (včetně okamžitého naučení odhalené zelené dlaždice z obrazovky „Špatně“) a Rohový Overlay využívá perzistentní `VisualAnswerCache` (64-bitový dHash otisk obrazovky).
-- **Přesný Google Gemini failover pool & šifrovaný klíč:**
+- **Přesný Google Gemini failover pool & 2 šifrované klíče:**
   - `gemini-3.6-flash` → `gemini-3.8-flash` → `gemini-3.5-flash-lite` → `gemini-3.1-flash-lite` (klíč se posílá výhradně přes hlavičku `x-goog-api-key` a je šifrován v **Android Keystore `AES-256-GCM`**).
+  - Volitelný **2. API klíč pro AI bota v Robot Runu**, takže při současném hraní za dva profily v Robot Runu na sebe AI bot a Rohový Overlay nikdy nečekají.
+- **Úplný běh na pozadí bez mini-okna (`BackgroundWebViewHost`):**
+  - Při přepnutí do Chromu nebo aplikace Kahoot běží AI bot 100 % na pozadí v neviditelné plné velikosti (včetně WebGL `preserveDrawingBuffer` pro Robot Run CV) i s opraveným dual-clickem pro malé PiP okno.
 
 ---
 
