@@ -4,10 +4,20 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import cz.korectasistent.app.model.AnswerOrigin
+import cz.korectasistent.app.model.ApiUsageStats
+import cz.korectasistent.app.model.CornerPosition
 import cz.korectasistent.app.model.KahootGameMode
 import cz.korectasistent.app.model.MinigameControlMode
+import cz.korectasistent.app.model.OptionShape
 import cz.korectasistent.app.model.ResponseSpeed
+import cz.korectasistent.app.model.ScanHistoryItem
+import org.json.JSONArray
+import org.json.JSONObject
 import java.security.KeyStore
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -120,6 +130,161 @@ class SecureKeyVault(context: Context) {
         prefs.edit().putBoolean(KEY_HAPTIC, enabled).apply()
     }
 
+    // --- Nastavení Rohového Overlaye (sloučeno z cerect asstent 2) ---
+
+    fun getCornerPosition(): CornerPosition =
+        CornerPosition.fromName(prefs.getString(KEY_CORNER_POSITION, CornerPosition.TOP_RIGHT.name))
+
+    fun saveCornerPosition(pos: CornerPosition) {
+        prefs.edit().putString(KEY_CORNER_POSITION, pos.name).apply()
+    }
+
+    fun getCornerOpacity(): Float = prefs.getFloat(KEY_CORNER_OPACITY, 0.20f).coerceIn(0.05f, 1.0f)
+    fun saveCornerOpacity(alpha: Float) {
+        prefs.edit().putFloat(KEY_CORNER_OPACITY, alpha.coerceIn(0.05f, 1.0f)).apply()
+    }
+
+    fun getAutoDismissSeconds(): Int = prefs.getInt(KEY_AUTO_DISMISS_SEC, 4).coerceIn(0, 15)
+    fun saveAutoDismissSeconds(seconds: Int) {
+        prefs.edit().putInt(KEY_AUTO_DISMISS_SEC, seconds.coerceIn(0, 15)).apply()
+    }
+
+    fun isStealthBadgeMode(): Boolean = prefs.getBoolean(KEY_STEALTH_BADGE, true)
+    fun saveStealthBadgeMode(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_STEALTH_BADGE, enabled).apply()
+    }
+
+    fun isPopupCardDisabled(): Boolean = prefs.getBoolean(KEY_DISABLE_POPUP_CARD, false)
+    fun savePopupCardDisabled(disabled: Boolean) {
+        prefs.edit().putBoolean(KEY_DISABLE_POPUP_CARD, disabled).apply()
+    }
+
+    fun isClassicSingleQuerySharingEnabled(): Boolean = prefs.getBoolean(KEY_CLASSIC_SINGLE_QUERY, true)
+    fun saveClassicSingleQuerySharingEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_CLASSIC_SINGLE_QUERY, enabled).apply()
+    }
+
+    fun isAutoPushClassicToOverlayEnabled(): Boolean = prefs.getBoolean(KEY_AUTO_PUSH_CLASSIC, true)
+    fun saveAutoPushClassicToOverlayEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AUTO_PUSH_CLASSIC, enabled).apply()
+    }
+
+    fun recordApiCall() {
+        val now = System.currentTimeMillis()
+        val today = todayDateKey(now)
+        val savedDate = prefs.getString(KEY_API_USAGE_DATE, "") ?: ""
+        val current = if (savedDate == today) prefs.getInt(KEY_API_USAGE_TODAY, 0) else 0
+        val savedCalls = if (savedDate == today) prefs.getInt(KEY_API_SAVED_TODAY, 0) else 0
+        prefs.edit()
+            .putString(KEY_API_USAGE_DATE, today)
+            .putInt(KEY_API_USAGE_TODAY, current + 1)
+            .putInt(KEY_API_SAVED_TODAY, savedCalls)
+            .apply()
+        synchronized(recentCallTimestamps) {
+            recentCallTimestamps.add(now)
+            recentCallTimestamps.removeAll { now - it > 60_000L }
+        }
+    }
+
+    fun recordSavedApiCall() {
+        val now = System.currentTimeMillis()
+        val today = todayDateKey(now)
+        val savedDate = prefs.getString(KEY_API_USAGE_DATE, "") ?: ""
+        val current = if (savedDate == today) prefs.getInt(KEY_API_USAGE_TODAY, 0) else 0
+        val savedCalls = if (savedDate == today) prefs.getInt(KEY_API_SAVED_TODAY, 0) else 0
+        prefs.edit()
+            .putString(KEY_API_USAGE_DATE, today)
+            .putInt(KEY_API_USAGE_TODAY, current)
+            .putInt(KEY_API_SAVED_TODAY, savedCalls + 1)
+            .apply()
+    }
+
+    fun getApiUsageStats(): ApiUsageStats {
+        val now = System.currentTimeMillis()
+        val today = todayDateKey(now)
+        val savedDate = prefs.getString(KEY_API_USAGE_DATE, "") ?: ""
+        val usedToday = if (savedDate == today) prefs.getInt(KEY_API_USAGE_TODAY, 0) else 0
+        val savedToday = if (savedDate == today) prefs.getInt(KEY_API_SAVED_TODAY, 0) else 0
+        val usedMin = synchronized(recentCallTimestamps) {
+            recentCallTimestamps.removeAll { now - it > 60_000L }
+            recentCallTimestamps.size
+        }
+        return ApiUsageStats(
+            usedToday = usedToday,
+            savedBySharingToday = savedToday,
+            usedThisMinute = usedMin,
+            dateKey = today
+        )
+    }
+
+    fun resetTodayApiUsage() {
+        val today = todayDateKey(System.currentTimeMillis())
+        prefs.edit()
+            .putString(KEY_API_USAGE_DATE, today)
+            .putInt(KEY_API_USAGE_TODAY, 0)
+            .putInt(KEY_API_SAVED_TODAY, 0)
+            .apply()
+        synchronized(recentCallTimestamps) { recentCallTimestamps.clear() }
+    }
+
+    fun getScanHistory(): List<ScanHistoryItem> {
+        val raw = prefs.getString(KEY_SCAN_HISTORY, "[]") ?: "[]"
+        val out = mutableListOf<ScanHistoryItem>()
+        runCatching {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val shape = runCatching { OptionShape.valueOf(o.optString("shape", "UNKNOWN")) }
+                    .getOrDefault(OptionShape.UNKNOWN)
+                val origin = runCatching { AnswerOrigin.valueOf(o.optString("origin", "GEMINI_API")) }
+                    .getOrDefault(AnswerOrigin.GEMINI_API)
+                out.add(
+                    ScanHistoryItem(
+                        id = o.optString("id", "$i"),
+                        optionShape = shape,
+                        directAnswer = o.optString("directAnswer", ""),
+                        explanation = o.optString("explanation", ""),
+                        questionSummary = o.optString("questionSummary", ""),
+                        timestamp = o.optLong("timestamp", 0L),
+                        modelUsed = o.optString("modelUsed", ""),
+                        durationMs = o.optLong("durationMs", 0L),
+                        origin = origin
+                    )
+                )
+            }
+        }
+        return out
+    }
+
+    fun addScanHistoryItem(item: ScanHistoryItem) {
+        val updated = (listOf(item) + getScanHistory()).take(30)
+        runCatching {
+            val arr = JSONArray()
+            updated.forEach { entry ->
+                arr.put(
+                    JSONObject()
+                        .put("id", entry.id)
+                        .put("shape", entry.optionShape.name)
+                        .put("directAnswer", entry.directAnswer)
+                        .put("explanation", entry.explanation)
+                        .put("questionSummary", entry.questionSummary)
+                        .put("timestamp", entry.timestamp)
+                        .put("modelUsed", entry.modelUsed)
+                        .put("durationMs", entry.durationMs)
+                        .put("origin", entry.origin.name)
+                )
+            }
+            prefs.edit().putString(KEY_SCAN_HISTORY, arr.toString()).apply()
+        }
+    }
+
+    fun clearScanHistory() {
+        prefs.edit().remove(KEY_SCAN_HISTORY).apply()
+    }
+
+    private fun todayDateKey(nowMs: Long): String =
+        SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(nowMs))
+
     private fun maskKey(key: String): String {
         if (key.length <= 8) return "••••••••"
         return "${key.take(4)}••••${key.takeLast(4)}"
@@ -160,5 +325,18 @@ class SecureKeyVault(context: Context) {
         private const val KEY_CONTROL_MODE = "default_control_mode"
         private const val KEY_CV_OVERLAY = "show_cv_overlay"
         private const val KEY_HAPTIC = "haptic_enabled"
+        private const val KEY_CORNER_POSITION = "overlay_corner_position"
+        private const val KEY_CORNER_OPACITY = "overlay_corner_opacity"
+        private const val KEY_AUTO_DISMISS_SEC = "overlay_auto_dismiss_sec"
+        private const val KEY_STEALTH_BADGE = "overlay_stealth_badge"
+        private const val KEY_DISABLE_POPUP_CARD = "overlay_disable_popup_card"
+        private const val KEY_CLASSIC_SINGLE_QUERY = "classic_single_query_sharing"
+        private const val KEY_AUTO_PUSH_CLASSIC = "auto_push_classic_to_overlay"
+        private const val KEY_API_USAGE_DATE = "api_usage_date"
+        private const val KEY_API_USAGE_TODAY = "api_usage_today"
+        private const val KEY_API_SAVED_TODAY = "api_saved_today"
+        private const val KEY_SCAN_HISTORY = "overlay_scan_history_v1"
+
+        private val recentCallTimestamps = mutableListOf<Long>()
     }
 }

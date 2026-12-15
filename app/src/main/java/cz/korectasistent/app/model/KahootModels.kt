@@ -64,7 +64,6 @@ data class SessionConfig(
     fun normalizedStartUrl(): String {
         val trimmed = pinOrUrl.trim()
         return when {
-            trimmed.startsWith("file:///android_asset/kahoot_test_suite.html", ignoreCase = true) -> trimmed
             trimmed.startsWith("https://", ignoreCase = true) -> trimmed
             trimmed.contains("kahoot.it", ignoreCase = true) -> "https://$trimmed"
             else -> "https://kahoot.it/"
@@ -73,9 +72,6 @@ data class SessionConfig(
 
     fun extractedPin(): String {
         val trimmed = pinOrUrl.trim()
-        if (trimmed.startsWith("file://", ignoreCase = true)) {
-            return "999999"
-        }
         if (trimmed.contains("kahoot.it", ignoreCase = true)) {
             val regex = Regex("""(?:challenge/|pin=|gameid=)(\d{4,12})""", RegexOption.IGNORE_CASE)
             return regex.find(trimmed)?.groupValues?.getOrNull(1) ?: ""
@@ -132,6 +128,7 @@ data class KahootDomSnapshot(
     val submitButtonX: Float? = null,
     val submitButtonY: Float? = null,
     val feedbackResult: FeedbackOutcome = FeedbackOutcome.UNKNOWN,
+    val revealedCorrectTexts: List<String> = emptyList(),
     val correctInventoryCount: Int? = null,
     val hasNextButton: Boolean = false,
     val hasCanvas: Boolean = false,

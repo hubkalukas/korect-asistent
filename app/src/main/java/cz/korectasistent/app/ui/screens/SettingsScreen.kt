@@ -272,29 +272,29 @@ fun SettingsScreen(
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Text(
-                    text = "Učení z chyb (Paměť otázek)",
+                    text = "Úložiště odpovědí a učení z chyb",
                     style = MaterialTheme.typography.titleMedium,
                     color = Color.White
                 )
                 Text(
-                    text = "Ověřených správných odpovědí: ${uiState.learnedVerifiedCount} • Vyloučených chybných voleb: ${uiState.learnedEliminatedMistakesCount}",
+                    text = "Ověřených odpovědí (AI hráč): ${uiState.learnedVerifiedCount} • Vyloučených chyb: ${uiState.learnedEliminatedMistakesCount} • Vizuální cache (Overlay): ${controller.visualCacheSize()}",
                     color = EmeraldSuccess,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold
                 )
                 Text(
-                    text = "AI si ukládá, které odpovědi Kahoot vyhodnotil jako správné nebo chybné (funguje i při promíchání barev tlačítek), takže stejnou chybu příště neudělá.",
+                    text = "Společné trvalé úložiště pro AI hráče i Rohový Overlay: naučené odpovědi se v Robot Runu i Klasiku načítají okamžitě s 0 API dotazy.",
                     color = SlateTextSecondary,
                     fontSize = 12.sp,
                     lineHeight = 17.sp
                 )
                 OutlinedButton(
                     onClick = { controller.clearMistakeMemory() },
-                    enabled = uiState.learnedVerifiedCount > 0 || uiState.learnedEliminatedMistakesCount > 0,
+                    enabled = uiState.learnedVerifiedCount > 0 || uiState.learnedEliminatedMistakesCount > 0 || controller.visualCacheSize() > 0,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Icon(Icons.Default.DeleteOutline, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Text(" Vymazat naučenou paměť")
+                    Text(" Vymazat celé úložiště odpovědí")
                 }
             }
         }
@@ -331,7 +331,7 @@ fun SettingsScreen(
                     )
                 }
                 Text(
-                    text = "Poznámka: Automatické čtení textu funguje u vlastních kvízů a cvičných testů se zobrazením otázek na obrazovce zařízení (a ve vestavěné Testovací laboratoři). Kdykoliv můžeš kliknout na Pauza v horní liště a převzít ovládání ručně. Používej zodpovědně v souladu s pravidly dané platformy.",
+                    text = "Poznámka: Jeden sdílený Gemini API klíč pohání jak autonomního AI hráče, tak plovoucí Rohový Overlay. Kdykoliv můžeš kliknout na Pauza v horní liště a převzít ovládání ručně. Používej zodpovědně v souladu s pravidly dané platformy.",
                     color = SlateTextSecondary,
                     fontSize = 12.sp,
                     lineHeight = 17.sp

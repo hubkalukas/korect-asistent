@@ -253,7 +253,7 @@ class MinigameVisionEngine {
         // Sleduj, zda se hráč nezasekl o překážku
         updateStuckMemory(playerPos)
 
-        // Najdi největší souvislý klastr skutečných zelených dlaždic (BFS) — min. 4 buňky!
+        // Najdi největší souvislý klastr skutečných zelených dlaždic (BFS) — min. 7 buněk A čisté okolí bez vánočních dárků!
         val visited = BooleanArray(cols * rows)
         var bestClusterCells: List<Int> = emptyList()
         var bestClusterScore = 0f
@@ -292,10 +292,14 @@ class MinigameVisionEngine {
                     }
                 }
 
-                // Skutečné zelené pole má alespoň 4 souvislé buňky (ne 1 zelený dárek nebo malou kontrolku!)
-                if (cluster.size >= 4 && scoreSum > bestClusterScore) {
-                    bestClusterScore = scoreSum
-                    bestClusterCells = cluster
+                // Skutečné zelené pole má alespoň 7 souvislých buněk (cca 1+ plná podlahová dlaždice)
+                // a jeho 2-buňkové okolí (halo) nesmí být plné barevných mašlí/krabic (vánoční dárky)!
+                if (cluster.size >= 7 && scoreSum > bestClusterScore) {
+                    val haloClutter = computeClusterHaloClutter(cluster, cols, rows, obstacleClutterRatio)
+                    if (haloClutter < 0.22f) {
+                        bestClusterScore = scoreSum
+                        bestClusterCells = cluster
+                    }
                 }
             }
         }
@@ -373,7 +377,7 @@ class MinigameVisionEngine {
         framesWithoutGreenZone++
         if (turnCooldownFrames > 0) turnCooldownFrames--
 
-        val edgePointer = detectEdgeGreenPointer(isCleanGreenCell, cols, rows, yStart, arenaH, height)
+        val edgePointer = detectEdgeGreenPointer(isCleanGreenCell, obstacleClutterRatio, cols, rows, yStart, arenaH, height)
         if (edgePointer != null) {
             val (edx, edy) = normalizeVector(edgePointer.normX - playerPos.normX, edgePointer.normY - playerPos.normY)
             if (hypot(edx - lastEdgeDirX, edy - lastEdgeDirY) < 0.6f) {
@@ -525,11 +529,49 @@ class MinigameVisionEngine {
     }
 
     /**
-     * Hledá na okrajích obrazovky (mimo horní stropní větráky) alespoň 2 čistě zelené buňky,
+     * Změří průměrný barevný šum překážek (fialové/oranžové/modré dárky a mašle — NIKOLIV červený laser!)
+     * v 2-buňkovém prstenci (halo) kolem kandidátního zeleného klastru.
+     * Zelený vánoční dárek v hromadě dárků má haloClutter 0,30–0,70 → spolehlivě zamítnut.
+     * Skutečné zelené bezpečné pole na šedofialové podlaze (i vedle červeného laseru) má haloClutter < 0,12!
+     */
+    private fun computeClusterHaloClutter(
+        cluster: List<Int>,
+        cols: Int,
+        rows: Int,
+        obstacleClutterRatio: FloatArray
+    ): Float {
+        val inCluster = BooleanArray(cols * rows)
+        for (idx in cluster) inCluster[idx] = true
+        val haloSeen = BooleanArray(cols * rows)
+        var clutterSum = 0f
+        var haloCount = 0
+        for (idx in cluster) {
+            val cr = idx / cols
+            val cc = idx % cols
+            for (dr in -2..2) {
+                val nr = cr + dr
+                if (nr !in 0 until rows) continue
+                for (dc in -2..2) {
+                    val nc = cc + dc
+                    if (nc !in 0 until cols) continue
+                    val nIdx = nr * cols + nc
+                    if (inCluster[nIdx] || haloSeen[nIdx]) continue
+                    haloSeen[nIdx] = true
+                    clutterSum += obstacleClutterRatio[nIdx]
+                    haloCount++
+                }
+            }
+        }
+        return if (haloCount > 0) clutterSum / haloCount else 0f
+    }
+
+    /**
+     * Hledá na okrajích obrazovky (mimo horní stropní větráky a mimo dárky!) alespoň 2 čistě zelené buňky,
      * které signalizují šipku/ukazatel směru k zelené zóně mimo záběr.
      */
     private fun detectEdgeGreenPointer(
         isCleanGreenCell: BooleanArray,
+        obstacleClutterRatio: FloatArray,
         cols: Int,
         rows: Int,
         yStart: Int,
@@ -545,6 +587,21 @@ class MinigameVisionEngine {
                 val isBorder = c <= 1 || c >= cols - 2 || r >= rows - 2 || r == minRow
                 if (!isBorder) continue
                 if (isCleanGreenCell[r * cols + c]) {
+                    // Ověř, že v bezprostředním 3x3 okolí okrajové buňky nejsou barevné vánoční dárky
+                    var localClutter = 0f
+                    var localCount = 0
+                    for (dr in -1..1) {
+                        val nr = r + dr
+                        if (nr !in 0 until rows) continue
+                        for (dc in -1..1) {
+                            val nc = c + dc
+                            if (nc !in 0 until cols) continue
+                            localClutter += obstacleClutterRatio[nr * cols + nc]
+                            localCount++
+                        }
+                    }
+                    if (localCount > 0 && (localClutter / localCount) >= 0.20f) continue
+
                     sumX += (c + 0.5f) / cols
                     sumY += (yStart + ((r + 0.5f) / rows) * arenaH) / height
                     count++

@@ -81,17 +81,18 @@ object KahootDomScripts {
                     for (const el of list) {
                         if (!isVisible(el)) continue;
                         const r = el.getBoundingClientRect();
-                        if (r.width < 40 || r.height < 32) continue;
+                        // V režimu na šířku (landscape) jsou tlačítka odpovědí na mobilu nižší (18–28 px)!
+                        if (r.width < 32 || r.height < 14) continue;
                         const dup = out.some(prev => {
                             const pr = prev.getBoundingClientRect();
-                            return Math.abs(pr.left - r.left) < 16 && Math.abs(pr.top - r.top) < 16;
+                            return Math.abs(pr.left - r.left) < 10 && Math.abs(pr.top - r.top) < 10;
                         });
                         if (!dup) out.push(el);
                     }
                     out.sort((a, b) => {
                         const ra = a.getBoundingClientRect();
                         const rb = b.getBoundingClientRect();
-                        if (Math.abs(ra.top - rb.top) > 24) return ra.top - rb.top;
+                        if (Math.abs(ra.top - rb.top) > 12) return ra.top - rb.top;
                         return ra.left - rb.left;
                     });
                     return out;
@@ -108,7 +109,7 @@ object KahootDomScripts {
                     const candidateButtons = dedupeAndSortButtons(Array.from(document.querySelectorAll('button, [role="button"]')).filter(b => {
                         if (!isVisible(b) || !isAnswerEnabled(b)) return false;
                         const r = b.getBoundingClientRect();
-                        return r.width >= vw * 0.30 && r.height >= 42 && r.top >= vh * 0.25 && r.bottom <= vh * 0.96;
+                        return r.width >= vw * 0.25 && r.height >= 16 && r.top >= vh * 0.20 && r.bottom <= vh * 0.98;
                     }));
                     if (candidateButtons.length >= 2 && candidateButtons.length <= 4) {
                         const hasQuizColors = candidateButtons.some(b => {
@@ -257,7 +258,8 @@ object KahootDomScripts {
 
                 // Feedback outcome detection (multilingual EN/CZ/SK/DE + Robot Run answer-result ONLY when buttons disabled or off question screen!)
                 let feedbackResult = 'UNKNOWN';
-                const answerResultEl = document.querySelector('[data-functional-selector="answer-result"]');
+                const revealedCorrectTexts = [];
+                const answerResultEl = Array.from(document.querySelectorAll('[data-functional-selector="answer-result"]')).find(isVisible);
                 const answerResultText = answerResultEl ? (answerResultEl.innerText || '').trim().toLowerCase() : '';
                 const correctEl = Array.from(document.querySelectorAll('[data-functional-selector="correct-answer-result"]')).find(isVisible);
                 const incorrectEl = Array.from(document.querySelectorAll('[data-functional-selector="incorrect-answer-result"]')).find(isVisible);
@@ -267,6 +269,13 @@ object KahootDomScripts {
                         feedbackResult = 'CORRECT';
                     } else if (/\b(falsch|incorrect|nesprávně|nesprávne|špatně|wrong)\b/i.test(answerResultText)) {
                         feedbackResult = 'WRONG';
+                    }
+                } else if (hasDisabledAnswerButtons) {
+                    const headText = lowerBody.slice(0, 260);
+                    if (incorrectEl || /\b(incorrect|nesprávně|nesprávne|špatně|falsch|wrong)\b/i.test(headText)) {
+                        feedbackResult = 'WRONG';
+                    } else if (correctEl || /\b(correct|správně|správne|richtig)\b/i.test(headText)) {
+                        feedbackResult = 'CORRECT';
                     }
                 } else if (options.length === 0) {
                     const headText = lowerBody.slice(0, 260);
@@ -287,6 +296,39 @@ object KahootDomScripts {
                                 if (r > 165 && r > g + 75 && r > b + 45) { feedbackResult = 'WRONG'; break; }
                             }
                         }
+                    }
+                }
+
+                // Na obrazovce vyhodnocení (Incorrect) Kahoot zvýrazní skutečnou správnou dlaždici zeleně / fajfkou — přečti ji pro okamžité učení!
+                if (hasDisabledAnswerButtons && (feedbackResult === 'WRONG' || feedbackResult === 'CORRECT')) {
+                    const explicitCorrect = [];
+                    const brightGreenTiles = [];
+                    let dimmedOrNonStandardCount = 0;
+                    for (const el of allAnswerEls) {
+                        const txt = (el.innerText || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+                        if (!txt) continue;
+                        const st = window.getComputedStyle(el);
+                        const op = parseFloat(st.opacity || '1');
+                        const bg = st.backgroundColor || '';
+                        const m = bg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+                        const r = m ? parseInt(m[1], 10) : 0;
+                        const g = m ? parseInt(m[2], 10) : 0;
+                        const b = m ? parseInt(m[3], 10) : 0;
+                        const isGreenBg = g > 115 && g > r + 30 && g > b + 20;
+                        const isGreyishOrRed = (Math.abs(r - g) < 25 && Math.abs(g - b) < 25) || (r > 155 && r > g + 55);
+                        if (op < 0.85 || isGreyishOrRed) dimmedOrNonStandardCount++;
+
+                        const hasCorrectMarker = !!el.querySelector('[data-functional-selector*="correct"], [aria-label*="correct" i], [aria-label*="richtig" i], [data-testid*="correct"]');
+                        if (hasCorrectMarker) {
+                            explicitCorrect.push(txt);
+                        } else if (isGreenBg && op >= 0.90) {
+                            brightGreenTiles.push(txt);
+                        }
+                    }
+                    if (explicitCorrect.length > 0) {
+                        for (const t of explicitCorrect) revealedCorrectTexts.push(t);
+                    } else if (brightGreenTiles.length >= 1 && dimmedOrNonStandardCount >= Math.max(1, allAnswerEls.length - brightGreenTiles.length)) {
+                        for (const t of brightGreenTiles) revealedCorrectTexts.push(t);
                     }
                 }
 
@@ -360,6 +402,7 @@ object KahootDomScripts {
                     submitButtonX: submitButtonX,
                     submitButtonY: submitButtonY,
                     feedbackResult: feedbackResult,
+                    revealedCorrectTexts: revealedCorrectTexts,
                     correctInventoryCount: hasCheckMarkInventory ? correctInvCount : null,
                     hasNextButton: hasNextButton,
                     hasCanvas: hasCanvas,
@@ -450,7 +493,7 @@ object KahootDomScripts {
                     const s = window.getComputedStyle(el);
                     if (s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity || '1') < 0.05) return false;
                     const r = el.getBoundingClientRect();
-                    return r.width > 40 && r.height > 32;
+                    return r.width > 32 && r.height > 14;
                 };
                 const fireFullClick = (el) => {
                     const r = el.getBoundingClientRect();
@@ -473,13 +516,13 @@ object KahootDomScripts {
                     nodes = Array.from(document.querySelectorAll('button, [role="button"]')).filter(b => {
                         if (!isVis(b)) return false;
                         const r = b.getBoundingClientRect();
-                        return r.width >= vw * 0.30 && r.height >= 42 && r.top >= vh * 0.25 && r.bottom <= vh * 0.96;
+                        return r.width >= vw * 0.25 && r.height >= 16 && r.top >= vh * 0.20 && r.bottom <= vh * 0.98;
                     });
                 }
                 nodes.sort((a, b) => {
                     const ra = a.getBoundingClientRect();
                     const rb = b.getBoundingClientRect();
-                    if (Math.abs(ra.top - rb.top) > 24) return ra.top - rb.top;
+                    if (Math.abs(ra.top - rb.top) > 12) return ra.top - rb.top;
                     return ra.left - rb.left;
                 });
                 const picks = [$arr];
@@ -688,29 +731,6 @@ object KahootDomScripts {
                 const ctx = tmp.getContext('2d');
                 ctx.drawImage(src, 0, 0, tmp.width, tmp.height);
                 return tmp.toDataURL('image/jpeg', 0.65);
-            } catch (e) {
-                return 'null';
-            }
-        })();
-    """.trimIndent()
-
-    /**
-     * Pouze pro vestavěný offline testovací harness (file:///android_asset/kahoot_test_suite.html).
-     * Umožní plný end-to-end test WebView + AccuracyPlanneru + CV arény i bez API klíče.
-     */
-    val READ_LOCAL_HARNESS_KEY_JS = """
-        (function() {
-            try {
-                if (!window.location.href.startsWith('file:///android_asset/kahoot_test_suite.html')) return 'null';
-                const list = window.__TEST_HARNESS_ANSWERS__;
-                const title = (document.getElementById('q-title') || {}).textContent || '';
-                const hit = (list || []).find(q => q.text === title);
-                if (!hit) return 'null';
-                return JSON.stringify({
-                    correctIndices: hit.correct || [],
-                    typedAnswer: hit.answer || null,
-                    optionCount: (hit.options || []).length
-                });
             } catch (e) {
                 return 'null';
             }

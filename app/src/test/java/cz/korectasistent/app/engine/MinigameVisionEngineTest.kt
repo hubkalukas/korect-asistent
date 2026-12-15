@@ -178,4 +178,46 @@ class MinigameVisionEngineTest {
             )
         }
     }
+
+    @Test
+    fun ignoresLargeGreenGiftBoxSurroundedByPurpleAndOrangePresents() {
+        val width = 180
+        val height = 280
+        val lavenderFloor = 0xFFA286A5.toInt()
+        val brightGreenGift = 0xFF55E655.toInt()
+        val purpleRibbon = 0xFF7C3AED.toInt()
+        val orangeBow = 0xFFF97316.toInt()
+        val blueBox = 0xFF2563EB.toInt()
+
+        val pixels = IntArray(width * height) { lavenderFloor }
+
+        // Hromada fialovo-oranžovo-modrých vánočních dárků vpravo (x = 100..170, y = 120..240)
+        for (y in 120 until 240) {
+            for (x in 100 until 170) {
+                pixels[y * width + x] = when (((x / 6) + (y / 6)) % 3) {
+                    0 -> purpleRibbon
+                    1 -> orangeBow
+                    else -> blueBox
+                }
+            }
+        }
+        // Uprostřed hromady dárků je větší jasně zelená krabička dárku (30x30 px ~ 9 buněk!)
+        for (y in 165 until 195) {
+            for (x in 118 until 148) {
+                pixels[y * width + x] = brightGreenGift
+            }
+        }
+
+        val engine = MinigameVisionEngine()
+        val frame = engine.analyzePixels(pixels, width, height, KahootGameMode.ROBOT_RUN_SAFE_ZONE)
+
+        assertTrue(
+            "Halo clutter filtr musí zamítnout zelený dárek obklopený fialovo-oranžovými krabicemi (conf=${frame.safeZoneConfidence})",
+            frame.safeZoneConfidence < 0.35f
+        )
+        assertTrue(
+            "Nesmí hlásit nalezení zeleného pole u vánočního dárku (desc=${frame.actionDescriptionCz})",
+            !frame.actionDescriptionCz.contains("Zelené pole")
+        )
+    }
 }

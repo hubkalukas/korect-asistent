@@ -2,8 +2,11 @@ package cz.korectasistent.app.data
 
 import android.graphics.Bitmap
 import android.util.Base64
+import cz.korectasistent.app.model.AnswerOrigin
 import cz.korectasistent.app.model.KahootDomSnapshot
 import cz.korectasistent.app.model.KahootGameMode
+import cz.korectasistent.app.model.OptionShape
+import cz.korectasistent.app.model.OverlayAnswerResult
 import cz.korectasistent.app.model.QuestionType
 import cz.korectasistent.app.model.QuizAiDecision
 import kotlinx.coroutines.Dispatchers
@@ -21,8 +24,8 @@ data class GeminiModelSpec(
 )
 
 /**
- * Rychlý Google Gemini API klient se stejným failover poolem jako v cerect asstent 2:
- * gemini-3.5-flash-lite -> gemini-3.1-flash-lite -> gemini-3.6-flash -> gemini-3.8-flash.
+ * Přesný a rychlý Google Gemini API klient s automatickým 4-modelovým failover poolem:
+ * gemini-3.6-flash (primární vysoká přesnost) -> gemini-3.8-flash -> gemini-3.5-flash-lite -> gemini-3.1-flash-lite.
  */
 class GeminiQuizClient {
 
@@ -82,6 +85,91 @@ class GeminiQuizClient {
         }
 
         Result.failure(RuntimeException("Všechny modely selhaly ($lastError)"))
+    }
+
+    /**
+     * Analýza libovolné obrazovky pro plovoucí Rohový Overlay (sloučeno z cerect asstent 2):
+     * rozpozná Kahoot barevné tvary (▲ červená, ◆ modrá, ● žlutá, ■ zelená) i obecné textové otázky.
+     */
+    suspend fun analyzeScreenForOverlay(
+        apiKey: String,
+        screenshot: Bitmap
+    ): Result<OverlayAnswerResult> = withContext(Dispatchers.IO) {
+        if (apiKey.isBlank()) {
+            return@withContext Result.failure(IllegalStateException("Chybí Gemini API klíč. Ulož jej v Nastavení."))
+        }
+
+        val prompt = """
+            Jsi přesný a rychlý kvízový AI asistent pro čtení obrazovky (Kahoot, Quizizz, testy, textové otázky v češtině, němčině, angličtině, slovenštině).
+            Pečlivě přečti otázku i všechny viditelné barevné dlaždice ze snímku obrazovky. Pozor na zápory (NENÍ / NOT / NICHT / KEIN) a význam slov v cizích jazycích!
+            Vrať VÝHRADNĚ platný JSON objekt bez markdownu:
+            {
+              "reasoning": "krátké ověření otázky a možností česky",
+              "optionShape": "RED_TRIANGLE|BLUE_DIAMOND|YELLOW_CIRCLE|GREEN_SQUARE|UNKNOWN",
+              "directAnswer": "přesný text správné odpovědi",
+              "explanation": "stručné české vysvětlení (max 1 věta)",
+              "questionSummary": "krátký přepis otázky z obrazovky"
+            }
+            Mapování barev Kahoot:
+            - RED_TRIANGLE = červená ▲ (vlevo nahoře)
+            - BLUE_DIAMOND = modrá ◆ (vpravo nahoře)
+            - YELLOW_CIRCLE = žlutá ● (vlevo dole)
+            - GREEN_SQUARE = zelená ■ (vpravo dole)
+            - UNKNOWN = pokud na obrazovce nejsou barevné kvízové volby (např. otevřená otázka / text).
+        """.trimIndent()
+
+        val parts = JSONArray()
+            .put(JSONObject().put("text", prompt))
+            .put(
+                JSONObject().put(
+                    "inlineData",
+                    JSONObject()
+                        .put("mimeType", "image/jpeg")
+                        .put("data", encodeBitmapJpeg(screenshot, maxDim = 960, quality = 78))
+                )
+            )
+
+        val payload = JSONObject()
+            .put("contents", JSONArray().put(JSONObject().put("parts", parts)))
+            .put(
+                "generationConfig",
+                JSONObject()
+                    .put("temperature", 0.0)
+                    .put("maxOutputTokens", 512)
+                    .put("responseMimeType", "application/json")
+            )
+
+        var lastError = "Neznámá chyba Gemini API"
+        for (model in CANDIDATE_MODELS) {
+            val startMs = System.currentTimeMillis()
+            try {
+                val rawJson = callModel(model.id, apiKey, payload.toString(), timeoutMs = 8000)
+                val elapsed = System.currentTimeMillis() - startMs
+                val obj = JSONObject(stripCodeFences(rawJson))
+                val shapeRaw = obj.optString("optionShape", "UNKNOWN")
+                val shape = runCatching { OptionShape.valueOf(shapeRaw.uppercase()) }
+                    .getOrElse { OptionShape.fromText(shapeRaw) }
+                val direct = obj.optString("directAnswer", "").trim()
+                    .ifBlank { if (shape != OptionShape.UNKNOWN) "${shape.symbol} ${shape.czechName}" else "Bez textu" }
+                val explanation = obj.optString("explanation", "").trim()
+                val summary = obj.optString("questionSummary", "").trim()
+                return@withContext Result.success(
+                    OverlayAnswerResult(
+                        optionShape = shape,
+                        correctIndices = if (shape.index >= 0) listOf(shape.index) else emptyList(),
+                        directAnswer = direct,
+                        explanation = explanation,
+                        questionSummary = summary,
+                        modelUsed = model.displayName,
+                        durationMs = elapsed,
+                        origin = AnswerOrigin.GEMINI_API
+                    )
+                )
+            } catch (e: Exception) {
+                lastError = "${model.id}: ${e.message ?: e.javaClass.simpleName}"
+            }
+        }
+        Result.failure(RuntimeException("Analýza selhala ($lastError)"))
     }
 
     suspend fun classifyMinigameScreen(
@@ -342,10 +430,10 @@ class GeminiQuizClient {
 
     companion object {
         val CANDIDATE_MODELS = listOf(
-            GeminiModelSpec("gemini-3.5-flash-lite", "Gemini 3.5 Flash Lite", "Primární • ~0,7 s"),
-            GeminiModelSpec("gemini-3.1-flash-lite", "Gemini 3.1 Flash Lite", "Záloha Lite"),
-            GeminiModelSpec("gemini-3.6-flash", "Gemini 3.6 Flash", "Reasoning záloha"),
-            GeminiModelSpec("gemini-3.8-flash", "Gemini 3.8 Flash", "Nejvyšší Flash záloha")
+            GeminiModelSpec("gemini-3.6-flash", "Gemini 3.6 Flash", "Primární • vysoká přesnost"),
+            GeminiModelSpec("gemini-3.8-flash", "Gemini 3.8 Flash", "Záloha • nejvyšší přesnost"),
+            GeminiModelSpec("gemini-3.5-flash-lite", "Gemini 3.5 Flash Lite", "Rychlá Lite záloha"),
+            GeminiModelSpec("gemini-3.1-flash-lite", "Gemini 3.1 Flash Lite", "Záložní Lite")
         )
     }
 }

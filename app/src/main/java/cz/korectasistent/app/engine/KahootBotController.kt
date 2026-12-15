@@ -22,6 +22,7 @@ import androidx.lifecycle.viewModelScope
 import cz.korectasistent.app.data.GeminiQuizClient
 import cz.korectasistent.app.data.MistakeMemory
 import cz.korectasistent.app.data.SecureKeyVault
+import cz.korectasistent.app.data.VisualAnswerCache
 import cz.korectasistent.app.service.KahootKeepAliveService
 import cz.korectasistent.app.model.BotLogEntry
 import cz.korectasistent.app.model.BotUiState
@@ -65,6 +66,7 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
 
     val vault = SecureKeyVault(application)
     private val mistakeMemory = MistakeMemory(application)
+    private val visualCache = VisualAnswerCache(application)
     private val geminiClient = GeminiQuizClient()
     private val accuracyPlanner = AccuracyPlanner()
     private val visionEngine = MinigameVisionEngine()
@@ -114,9 +116,7 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
     private var awaitingFeedbackForQuestion = false
     private var lastNextClickAt = 0L
     private var lastMinigameDomClickAt = 0L
-    private var lastGeminiClassifyAt = 0L
     private var autoDetectedMode: KahootGameMode = KahootGameMode.AUTO
-    private var offlineTestAiActive: Boolean = false
     private var podiumLoggedForSession: Boolean = false
     private var latestBoostX: Float = 0.50f
     private var latestBoostY: Float = 0.78f
@@ -160,9 +160,12 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
 
     fun clearMistakeMemory() {
         mistakeMemory.clearAll()
+        visualCache.clearAll()
         refreshMemoryStats()
-        addLog("Paměť chyb vymazána", "AI se začne učit od nuly.", LogSeverity.INFO)
+        addLog("Úložiště odpovědí vymazáno", "Paměť otázek i vizuální cache overlaye byly vyčištěny.", LogSeverity.INFO)
     }
+
+    fun visualCacheSize(): Int = visualCache.size()
 
     private fun refreshMemoryStats() {
         val s = mistakeMemory.stats()
@@ -185,9 +188,8 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
 
     fun startSession() {
         val cfg = _config.value
-        val isLocalTestUrl = cfg.normalizedStartUrl().startsWith("file:///android_asset/")
         val apiKey = vault.getApiKey()
-        if (apiKey.isNullOrBlank() && !isLocalTestUrl) {
+        if (apiKey.isNullOrBlank()) {
             _uiState.update { it.copy(lastError = "Nejprve ulož svůj Gemini API klíč v záložce Nastavení.") }
             return
         }
@@ -200,45 +202,7 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
             return
         }
 
-        offlineTestAiActive = isLocalTestUrl && apiKey.isNullOrBlank()
         launchSessionInternal(cfg)
-    }
-
-    /**
-     * Spustí vestavěný realistický testovací Kahoot (všech 5 herních módů) přímo v reálném WebView.
-     */
-    fun startBuiltInKahootTest(
-        mode: KahootGameMode,
-        targetAccuracyPercent: Int = _config.value.targetAccuracyPercent,
-        useOfflineTestAi: Boolean = true
-    ) {
-        val testUrl = "file:///android_asset/kahoot_test_suite.html?mode=${mode.name}"
-        val testCfg = _config.value.copy(
-            pinOrUrl = testUrl,
-            nickname = _config.value.nickname.ifBlank { "KorectAI" },
-            targetAccuracyPercent = targetAccuracyPercent.coerceIn(50, 100),
-            gameMode = mode,
-            responseSpeed = ResponseSpeed.TURBO,
-            fallbackQuestionCount = 10
-        )
-        _config.value = testCfg
-        offlineTestAiActive = useOfflineTestAi || vault.getApiKey().isNullOrBlank()
-        launchSessionInternal(testCfg)
-    }
-
-    /**
-     * Otevře reálné https://kahoot.it/ v režimu živé DOM diagnostiky (i bez API klíče)
-     * pro vývoj a kontrolu selektorů.
-     */
-    fun startLiveDomInspector(url: String = "https://kahoot.it/") {
-        val inspectCfg = _config.value.copy(
-            pinOrUrl = url,
-            nickname = _config.value.nickname.ifBlank { "KorectDev" },
-            gameMode = KahootGameMode.AUTO
-        )
-        _config.value = inspectCfg
-        offlineTestAiActive = false
-        launchSessionInternal(inspectCfg)
     }
 
     suspend fun exportDomDiagnostic(): String {
@@ -267,9 +231,10 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
 
         addLog(
             "AI hráč spuštěn",
-            "PIN/URL: ${cfg.pinOrUrl.trim()} • Přezdívka: ${cfg.nickname.trim()} • Cíl: ${cfg.targetAccuracyPercent} % (chyby až na konci)${if (offlineTestAiActive) " • Testovací offline AI" else ""}",
+            "PIN/URL: ${cfg.pinOrUrl.trim()} • Přezdívka: ${cfg.nickname.trim()} • Cíl: ${cfg.targetAccuracyPercent} % (chyby až na konci)",
             LogSeverity.INFO
         )
+        SharedQuizCoordinator.updateBotSessionState(running = true, mode = cfg.gameMode, phase = KahootPagePhase.UNKNOWN)
 
         val startUrl = cfg.normalizedStartUrl()
         KahootKeepAliveService.startOrUpdate(
@@ -314,6 +279,7 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
         stopMinigameLoop()
         touchInjector.releaseAll(webViewRef?.get())
         KahootKeepAliveService.stop(getApplication())
+        SharedQuizCoordinator.updateBotSessionState(running = false, mode = KahootGameMode.AUTO, phase = KahootPagePhase.UNKNOWN)
         _uiState.update {
             it.copy(
                 isRunning = false,
@@ -342,7 +308,6 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
         awaitingFeedbackForQuestion = false
         lastNextClickAt = 0L
         lastMinigameDomClickAt = 0L
-        lastGeminiClassifyAt = 0L
         autoDetectedMode = cfg.gameMode
         podiumLoggedForSession = false
         latestHasBoostButton = false
@@ -377,6 +342,7 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
             autoDetectedMode = snap.detectedModeHint
         }
         val effectiveMode = if (cfg.gameMode != KahootGameMode.AUTO) cfg.gameMode else autoDetectedMode
+        SharedQuizCoordinator.updateBotSessionState(running = true, mode = effectiveMode, phase = snap.phase)
 
         // Aktualizuj N / index otázky a případnou pozici boost tlačítka z DOMu
         accuracyPlanner.updateFromDom(snap.questionIndex, snap.totalQuestions)
@@ -390,7 +356,11 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
         val invCount = snap.correctInventoryCount
         if (invCount != null) {
             if (awaitingFeedbackForQuestion && invCount > lastCorrectInventoryCount) {
-                recordQuestionFeedback(wasCorrect = true, hapticEnabled = cfg.hapticFeedback)
+                recordQuestionFeedback(
+                    wasCorrect = true,
+                    hapticEnabled = cfg.hapticFeedback,
+                    revealedCorrectTexts = snap.revealedCorrectTexts
+                )
             }
             lastCorrectInventoryCount = invCount
         }
@@ -477,7 +447,21 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
             KahootPagePhase.FEEDBACK -> {
                 if (awaitingFeedbackForQuestion && snap.feedbackResult != FeedbackOutcome.UNKNOWN) {
                     val correct = snap.feedbackResult == FeedbackOutcome.CORRECT
-                    recordQuestionFeedback(wasCorrect = correct, hapticEnabled = cfg.hapticFeedback)
+                    recordQuestionFeedback(
+                        wasCorrect = correct,
+                        hapticEnabled = cfg.hapticFeedback,
+                        revealedCorrectTexts = snap.revealedCorrectTexts
+                    )
+                } else if (!awaitingFeedbackForQuestion && snap.revealedCorrectTexts.isNotEmpty() && lastAnsweredQuestionText.isNotBlank()) {
+                    // Pokud Kahoot zvýraznil správnou odpověď až o zlomek sekundy později, douč se ji dodatečně!
+                    mistakeMemory.recordResult(
+                        questionText = lastAnsweredQuestionText,
+                        optionTexts = lastAnsweredOptionTexts,
+                        chosenOptionTexts = snap.revealedCorrectTexts,
+                        chosenTypedAnswer = null,
+                        wasCorrect = true
+                    )
+                    refreshMemoryStats()
                 }
                 // V Kahoot Assignment může být na Feedback obrazovce rovnou tlačítko Next,
                 // klikáme na něj až po potvrzení výsledku a s bezpečnostní pauzou.
@@ -574,26 +558,45 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
             val verifiedFromMemory = mistakeMemory.findVerifiedCorrectIndices(snap.questionText, optionTexts)
             val eliminatedFromMemory = mistakeMemory.findEliminatedWrongIndices(snap.questionText, optionTexts)
             val eliminatedLabels = mistakeMemory.getEliminatedWrongLabels(snap.questionText, optionTexts)
+            val sharingEnabled = vault.isClassicSingleQuerySharingEnabled()
+            val autoPushOverlay = vault.isAutoPushClassicToOverlayEnabled()
 
-            val rawDecision = if (offlineTestAiActive && snap.url.startsWith("file:///android_asset/kahoot_test_suite.html")) {
-                solveLocalHarnessQuestion(webView, snap)
-            } else if (verifiedFromMemory.isNotEmpty() && snap.questionType != QuestionType.TYPE_ANSWER) {
+            // 1) Nejprve ověř trvalé úložiště (Robot Run i Klasik -> 0 API dotazů!)
+            // 2) V Klasickém módu ověř, zda Rohový Overlay tuto otázku právě vyřešil (1 dotaz celkem!)
+            val sharedFromOverlay = SharedQuizCoordinator.tryConsumeRecentOverlayAnswerForBot(
+                sharingEnabled = sharingEnabled,
+                questionText = snap.questionText,
+                optionTexts = optionTexts
+            )
+
+            var didCallGeminiApi = false
+            val rawDecision = if (verifiedFromMemory.isNotEmpty() && snap.questionType != QuestionType.TYPE_ANSWER) {
+                vault.recordSavedApiCall()
                 val wrongPool = (0 until snap.options.size).filter { it !in verifiedFromMemory }
                 cz.korectasistent.app.model.QuizAiDecision(
                     correctIndices = verifiedFromMemory,
                     wrongIndices = wrongPool,
                     confidence = 1.0,
-                    explanation = "Okamžitě zvoleno z paměti (již ověřeno jako správné ✓).",
-                    modelUsed = "Naučená paměť",
+                    explanation = "Okamžitě zvoleno z úložiště (již ověřeno jako správné ✓ • 0 API).",
+                    modelUsed = "Úložiště (0 API)",
                     latencyMs = 5L
                 )
+            } else if (sharedFromOverlay != null) {
+                vault.recordSavedApiCall()
+                sharedFromOverlay
             } else {
+                // V Klasik módu zaregistruj probíhající 1 dotaz, aby na něj Rohový Overlay počkal a neposílal druhý!
+                SharedQuizCoordinator.beginClassicBotSolve(fingerprint, sharingEnabled)
+                vault.recordApiCall()
+                didCallGeminiApi = true
+
                 // U reálného webového Kahootu VŽDY přilož GPU PixelCopy screenshot + vyloučené minulé chyby!
                 val screenshot = captureWebViewBitmap(webView, maxWidth = 760)
                 val result = geminiClient.solveQuestion(apiKey, snap, screenshot, eliminatedLabels)
                 screenshot?.recycle()
 
                 result.getOrElse { err ->
+                    SharedQuizCoordinator.cancelClassicBotSolve(fingerprint)
                     addLog("$qLabel • Chyba AI", err.message ?: "Neznámá chyba", LogSeverity.ERROR)
                     _uiState.update { it.copy(lastError = err.message) }
                     return
@@ -614,6 +617,18 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
                 } else {
                     rawDecision
                 }
+            }
+
+            // V Klasickém módu sdílej jediný výsledek rovnou s Rohovým Overlayem (případně auto-zobraz v rohu)!
+            if (didCallGeminiApi || verifiedFromMemory.isNotEmpty()) {
+                SharedQuizCoordinator.publishClassicBotResult(
+                    fingerprint = fingerprint,
+                    decision = decision,
+                    questionText = snap.questionText,
+                    optionTexts = optionTexts,
+                    sharingEnabled = sharingEnabled,
+                    autoPushToOverlay = autoPushOverlay
+                )
             }
 
             // Nastavitelné přirozené tempo odpovědi
@@ -692,7 +707,11 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
      *    (prochází isTrusted=true v Reactu / Kahoot.it!).
      * 2) Jako pojistku pro Multi-Select Submit nebo pozadí doplní i JS Pointer/Mouse/Click event.
      */
-    private fun recordQuestionFeedback(wasCorrect: Boolean, hapticEnabled: Boolean) {
+    private fun recordQuestionFeedback(
+        wasCorrect: Boolean,
+        hapticEnabled: Boolean,
+        revealedCorrectTexts: List<String> = emptyList()
+    ) {
         if (!awaitingFeedbackForQuestion) return
         awaitingFeedbackForQuestion = false
         accuracyPlanner.recordOutcome(wasCorrect)
@@ -703,11 +722,27 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
             chosenTypedAnswer = lastAnsweredTypedText,
             wasCorrect = wasCorrect
         )
+        var learnedRevealedLabel: String? = null
+        if (!wasCorrect && revealedCorrectTexts.isNotEmpty()) {
+            mistakeMemory.recordResult(
+                questionText = lastAnsweredQuestionText,
+                optionTexts = lastAnsweredOptionTexts,
+                chosenOptionTexts = revealedCorrectTexts,
+                chosenTypedAnswer = null,
+                wasCorrect = true
+            )
+            learnedRevealedLabel = revealedCorrectTexts.joinToString(", ") { it.take(36) }
+        }
         refreshMemoryStats()
         val acc = accuracyPlanner.snapshot()
         _uiState.update { it.copy(accuracy = acc) }
+        val logTitle = when {
+            wasCorrect -> "Vyhodnoceno: Správně ✓ (zapamatováno)"
+            learnedRevealedLabel != null -> "Vyhodnoceno: Špatně ✗ • Naučeno správně: $learnedRevealedLabel"
+            else -> "Vyhodnoceno: Špatně ✗ (vyloučeno z příště)"
+        }
         addLog(
-            if (wasCorrect) "Vyhodnoceno: Správně ✓ (zapamatováno)" else "Vyhodnoceno: Špatně ✗ (vyloučeno z příště)",
+            logTitle,
             "Stav: ${acc.actualCorrect} ✓ / ${acc.actualWrong} ✗ (${acc.currentAccuracyPercent} %) • ${acc.summaryCz}",
             if (wasCorrect) LogSeverity.SUCCESS else LogSeverity.WARNING
         )
@@ -726,7 +761,7 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
             webView.resumeTimers()
             for (idx in chosenIndices) {
                 val opt = snap.options.getOrNull(idx)
-                if (opt != null && opt.width > 0.02f && opt.height > 0.02f) {
+                if (opt != null && opt.width > 0.02f && opt.height > 0.008f) {
                     val cx = (opt.left + opt.width * 0.5f).coerceIn(0.05f, 0.95f)
                     val cy = (opt.top + opt.height * 0.5f).coerceIn(0.08f, 0.94f)
                     touchInjector.tapNormalized(webView, cx, cy)
@@ -753,46 +788,12 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
         }
     }
 
-    private suspend fun solveLocalHarnessQuestion(
-        webView: WebView,
-        snap: KahootDomSnapshot
-    ): cz.korectasistent.app.model.QuizAiDecision {
-        val raw = evalJs(webView, KahootDomScripts.READ_LOCAL_HARNESS_KEY_JS)
-        val decoded = raw?.let { decodeJsStringResult(it) }
-        val correct = mutableListOf<Int>()
-        var typed: String? = null
-        var optCount = snap.options.size
-        if (!decoded.isNullOrBlank() && decoded != "null") {
-            runCatching {
-                val obj = JSONObject(decoded)
-                obj.optJSONArray("correctIndices")?.let { arr ->
-                    for (i in 0 until arr.length()) correct.add(arr.optInt(i))
-                }
-                typed = obj.optString("typedAnswer", "").takeIf { it.isNotBlank() && it != "null" }
-                optCount = obj.optInt("optionCount", snap.options.size)
-            }
-        }
-        if (correct.isEmpty() && snap.questionType != QuestionType.TYPE_ANSWER) correct.add(0)
-        val wrong = (0 until optCount.coerceAtLeast(2)).filter { it !in correct }
-        return cz.korectasistent.app.model.QuizAiDecision(
-            correctIndices = correct,
-            wrongIndices = wrong,
-            typedAnswer = typed,
-            typedWrongAnswer = "spatne",
-            confidence = 1.0,
-            explanation = "Lokální testovací harness (ověřuje DOM, plánovač chyb a minihry).",
-            modelUsed = "Offline Test Harness",
-            latencyMs = 45L
-        )
-    }
-
     private fun ensureMinigameLoopRunning(
         webView: WebView,
         effectiveMode: KahootGameMode,
         snap: KahootDomSnapshot
     ) {
         if (minigameLoopJob?.isActive == true) return
-        val cfg = _config.value
         val activeArenaMode = when {
             effectiveMode != KahootGameMode.AUTO && effectiveMode != KahootGameMode.CLASSIC_ASSIGNMENT -> effectiveMode
             snap.hasBoostHoldButton -> KahootGameMode.SUBMARINE_SQUAD
@@ -801,33 +802,16 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
 
         addLog(
             "Akční minihra aktivní",
-            "Zapínám CV ovládání pro mód: ${activeArenaMode.titleCz}",
+            "Zapínám CV ovládání pro mód: ${activeArenaMode.titleCz} (0 API dotazů)",
             LogSeverity.INFO
         )
 
         minigameLoopJob = viewModelScope.launch {
-            var currentArenaMode = activeArenaMode
+            val currentArenaMode = activeArenaMode
             while (isActive && _uiState.value.isRunning && !_uiState.value.isPaused) {
                 val wv = webViewRef?.get() ?: break
                 val frameBmp = captureWebViewBitmap(wv, maxWidth = 180)
                 if (frameBmp != null) {
-                    // Jednou za 4 s ověř mód pomocí Gemini Vision, pokud je v AUTO
-                    val now = System.currentTimeMillis()
-                    if (!offlineTestAiActive && cfg.gameMode == KahootGameMode.AUTO && now - lastGeminiClassifyAt > 4500L) {
-                        lastGeminiClassifyAt = now
-                        val copyForAi = frameBmp.copy(Bitmap.Config.ARGB_8888, false)
-                        launch(Dispatchers.IO) {
-                            val key = vault.getApiKey().orEmpty()
-                            geminiClient.classifyMinigameScreen(key, copyForAi).onSuccess { classified ->
-                                if (classified != KahootGameMode.CLASSIC_ASSIGNMENT && classified != KahootGameMode.AUTO) {
-                                    currentArenaMode = classified
-                                    autoDetectedMode = classified
-                                }
-                            }
-                            copyForAi.recycle()
-                        }
-                    }
-
                     val visionFrame = withContext(Dispatchers.Default) {
                         visionEngine.analyzeBitmap(frameBmp, currentArenaMode)
                     }
@@ -934,6 +918,14 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
             }
         }
 
+        val revealedCorrect = mutableListOf<String>()
+        obj.optJSONArray("revealedCorrectTexts")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val t = arr.optString(i, "").trim()
+                if (t.isNotBlank()) revealedCorrect.add(t)
+            }
+        }
+
         val actionTexts = mutableListOf<String>()
         obj.optJSONArray("actionButtonTexts")?.let { arr ->
             for (i in 0 until arr.length()) {
@@ -964,6 +956,7 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
             submitButtonX = submitX,
             submitButtonY = submitY,
             feedbackResult = fb,
+            revealedCorrectTexts = revealedCorrect,
             correctInventoryCount = invCount,
             hasNextButton = obj.optBoolean("hasNextButton", false),
             hasCanvas = obj.optBoolean("hasCanvas", false),
@@ -1140,5 +1133,6 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
         minigameLoopJob?.cancel()
         touchInjector.releaseAll(webViewRef?.get())
         KahootKeepAliveService.stop(getApplication())
+        SharedQuizCoordinator.updateBotSessionState(running = false, mode = KahootGameMode.AUTO, phase = KahootPagePhase.UNKNOWN)
     }
 }
