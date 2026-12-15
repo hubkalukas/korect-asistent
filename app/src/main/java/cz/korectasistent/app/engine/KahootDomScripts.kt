@@ -391,10 +391,10 @@ object KahootDomScripts {
                     phase = 'SCOREBOARD';
                 } else if (/how\s*confident|jak\s*si\s*jsi\s*jist|confidence/i.test(lowerBody)) {
                     phase = 'CONFIDENCE_PROMPT';
-                } else if (hasBoostHoldButton || hasCanvas) {
-                    phase = 'MINIGAME_ARENA';
                 } else if (url.includes('/instructions') || /you're in|see your nickname|waiting for|čekání na|jste ve hře|du bist drin/i.test(lowerBody)) {
                     phase = 'LOBBY';
+                } else if (hasBoostHoldButton || hasCanvas) {
+                    phase = 'MINIGAME_ARENA';
                 } else if (isLookUpScreen) {
                     phase = 'QUESTION_LOADING';
                 }

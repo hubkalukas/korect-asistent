@@ -81,20 +81,16 @@ class TouchInjector {
                 dispatchJoystickStep(webView, w, h, anchorNormX = 0.50f, anchorNormY = 0.72f, dx = dx, dy = dy)
             }
             MinigameControlMode.HYBRID -> {
-                // Pravidelný přímý tap na cíl pro tap-to-move hry + plynulý tah od hráče k cíli pro drag/joystick hry
-                if (now - lastPulseTapAt >= 420L) {
-                    lastPulseTapAt = now
-                    releaseAll(webView)
-                    tapNormalized(webView, targetNormX, targetNormY)
-                }
-                dispatchPlayerToTargetDrag(
+                // Plynulé nepřerušované držení virtuálního joysticku v Robot Runu — prst se NEZVEDÁ,
+                // dokud není panáček potvrzeně v bezpečí uvnitř zeleného pole!
+                dispatchJoystickStep(
                     webView = webView,
                     w = w,
                     h = h,
-                    playerNormX = playerNormX,
-                    playerNormY = playerNormY,
-                    targetNormX = targetNormX,
-                    targetNormY = targetNormY
+                    anchorNormX = 0.50f,
+                    anchorNormY = 0.76f,
+                    dx = dx,
+                    dy = dy
                 )
             }
         }
@@ -193,9 +189,9 @@ class TouchInjector {
     ) {
         val anchorX = w * anchorNormX
         val anchorY = h * anchorNormY
-        val radius = minOf(w, h) * 0.20f
-        val moveX = (anchorX + dx * radius).coerceIn(w * 0.08f, w * 0.92f)
-        val moveY = (anchorY + dy * radius).coerceIn(h * 0.14f, h * 0.92f)
+        val radius = minOf(w, h) * 0.22f
+        val moveX = (anchorX + dx * radius).coerceIn(w * 0.06f, w * 0.94f)
+        val moveY = (anchorY + dy * radius).coerceIn(h * 0.14f, h * 0.94f)
         val now = SystemClock.uptimeMillis()
 
         if (!isDragging) {
@@ -206,11 +202,19 @@ class TouchInjector {
             val down = MotionEvent.obtain(dragDownTime, now, MotionEvent.ACTION_DOWN, anchorX, anchorY, 0)
             webView.dispatchTouchEvent(down)
             down.recycle()
+
+            // Krok 1 (poloviční posun s +12 ms), aby PixiJS virtuální joystick okamžitě zachytil směr tahu!
+            val midX = (anchorX + moveX) * 0.5f
+            val midY = (anchorY + moveY) * 0.5f
+            val midMove = MotionEvent.obtain(dragDownTime, now + 12L, MotionEvent.ACTION_MOVE, midX, midY, 0)
+            webView.dispatchTouchEvent(midMove)
+            midMove.recycle()
         }
 
         lastTouchX = moveX
         lastTouchY = moveY
-        val move = MotionEvent.obtain(dragDownTime, now, MotionEvent.ACTION_MOVE, moveX, moveY, 0)
+        val moveTime = maxOf(now + 24L, dragDownTime + 24L)
+        val move = MotionEvent.obtain(dragDownTime, moveTime, MotionEvent.ACTION_MOVE, moveX, moveY, 0)
         webView.dispatchTouchEvent(move)
         move.recycle()
     }

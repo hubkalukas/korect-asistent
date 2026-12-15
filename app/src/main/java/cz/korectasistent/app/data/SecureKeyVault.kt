@@ -184,10 +184,15 @@ class SecureKeyVault(context: Context) {
     // --- Nastavení Rohového Overlaye (sloučeno z cerect asstent 2) ---
 
     fun getCornerPosition(): CornerPosition =
-        CornerPosition.fromName(prefs.getString(KEY_CORNER_POSITION, CornerPosition.TOP_RIGHT.name))
+        CornerPosition.fromName(prefs.getString(KEY_CORNER_POSITION_V2, CornerPosition.BOTTOM_RIGHT.name))
 
     fun saveCornerPosition(pos: CornerPosition) {
-        prefs.edit().putString(KEY_CORNER_POSITION, pos.name).apply()
+        prefs.edit().putString(KEY_CORNER_POSITION_V2, pos.name).apply()
+    }
+
+    fun isAutoStartOverlayEnabled(): Boolean = prefs.getBoolean(KEY_AUTO_START_OVERLAY, true)
+    fun saveAutoStartOverlayEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AUTO_START_OVERLAY, enabled).apply()
     }
 
     fun getCornerOpacity(): Float = prefs.getFloat(KEY_CORNER_OPACITY, 0.20f).coerceIn(0.05f, 1.0f)
@@ -384,7 +389,8 @@ class SecureKeyVault(context: Context) {
         private const val KEY_CONTROL_MODE = "default_control_mode"
         private const val KEY_CV_OVERLAY = "show_cv_overlay"
         private const val KEY_HAPTIC = "haptic_enabled"
-        private const val KEY_CORNER_POSITION = "overlay_corner_position"
+        private const val KEY_CORNER_POSITION_V2 = "overlay_corner_position_v2"
+        private const val KEY_AUTO_START_OVERLAY = "overlay_auto_start_enabled"
         private const val KEY_CORNER_OPACITY = "overlay_corner_opacity"
         private const val KEY_AUTO_DISMISS_SEC = "overlay_auto_dismiss_sec"
         private const val KEY_STEALTH_BADGE = "overlay_stealth_badge"

@@ -15,8 +15,8 @@ android {
         applicationId = "cz.korectasistent.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 10
-        versionName = "2.1.0"
+        versionCode = 12
+        versionName = "2.3.0"
     }
 
     buildTypes {

@@ -99,6 +99,7 @@ fun OverlayScreen(
     var autoDismissSec by remember { mutableIntStateOf(vault.getAutoDismissSeconds()) }
     var stealthBadge by remember { mutableStateOf(vault.isStealthBadgeMode()) }
     var popupDisabled by remember { mutableStateOf(vault.isPopupCardDisabled()) }
+    var autoStartOverlay by remember { mutableStateOf(vault.isAutoStartOverlayEnabled()) }
     var classicSharing by remember { mutableStateOf(vault.isClassicSingleQuerySharingEnabled()) }
     var autoPushClassic by remember { mutableStateOf(vault.isAutoPushClassicToOverlayEnabled()) }
     var historyItems by remember { mutableStateOf(vault.getScanHistory()) }
@@ -385,6 +386,16 @@ fun OverlayScreen(
                         )
                     }
                 }
+
+                ToggleRow(
+                    title = "Automaticky zapnout čtvereček při startu",
+                    subtitle = "Při otevření aplikace i při spuštění AI hráče rovnou spustí snímání celé obrazovky a rohový čtvereček.",
+                    checked = autoStartOverlay,
+                    onCheckedChange = {
+                        autoStartOverlay = it
+                        vault.saveAutoStartOverlayEnabled(it)
+                    }
+                )
 
                 ToggleRow(
                     title = "Stealth režim (jen barevný symbol)",

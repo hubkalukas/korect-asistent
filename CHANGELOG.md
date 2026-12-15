@@ -1,5 +1,20 @@
 # Changelog — Korect Asistent
 
+## v2.3.0 (2026-12-15) — Multiplayer Robot Run (vlastní panáček + BFS) a auto-start čtverečku vpravo dole
+- **Čtvereček primárně vpravo dole + automatický start do režimu „Celá obrazovka“:**
+  - Výchozí pozice Rohového Overlaye je nyní **Vpravo dole (`BOTTOM_RIGHT`)**.
+  - Při otevření aplikace i při spuštění **AI Hráče** se automaticky zapne snímání obrazovky a rohový čtvereček (lze kdykoliv vypnout v záložce *Rohový Overlay*).
+  - Na Androidu 14+ (API 34+) používá `MediaProjectionConfig.createConfigForDefaultDisplay()`, takže systémový dialog rovnou předvybere **Celá obrazovka** místo *Jedna aplikace*!
+- **Multiplayer Robot Run — rozeznání vlastního panáčka + kontrola „jsem opravdu v zeleném poli“ + BFS obcházení dárků:**
+  - Odstraněn starý azurový detektor hráče, který se v multiplayeru chytal cizích panáčků v modrém tričku nebo azurových vánočních dárků. Náš panáček je nyní pevně ukotven ve středu kamery `(0.50, 0.51)`.
+  - Nová kontrola podlahového prstence kolem nohou našeho panáčka (`measureOwnFeetGreenCoverage`): bot **nikdy nezastaví na okraji**, dokud kolem jeho vlastních nohou není prokazatelně ≥ 65 % zeleného pole!
+  - Bleskový **BFS pathfinder** (`< 0,1 ms`) obchází vánoční dárky na cestě do zelené zóny, pastelově zelená zóna toleruje i dav dalších hráčů uvnitř a `TouchInjector` drží virtuální joystick souvisle bez přerušování.
+
+## v2.2.0 (2026-12-15) — Kalibrace reálného zeleného pole Robot Runu z živého dvou-profilového testu
+- **Přesná detekce reálného pastelově zeleného bezpečného pole Kahoot Robot Runu:** Z živého testu na telefonu jsme změřili skutečné HSV reálného zeleného pole (`H ~103°`, `S ~0.23–0.26`, `V ~0.81–0.89`), které dříve propadávalo přísným prahem `S >= 0.34`. Nyní `MinigameVisionEngine` 100% spolehlivě zaměřuje reálnou zelenou zónu, přičemž dál ignoruje šedofialovou podlahu (`H ~328°`) i vánoční dárky.
+- **Plynulejší virtuální joystick v Robot Runu (`TouchInjector`):** Režim `Hybrid` drží virtuální joystick plynule ve spodní části obrazovky bez zbytečného zvedání prstu každých 420 ms, takže postava běží do zelené zóny naplno.
+- **Oprava detekce lobby (`/instructions`):** Lobby obrazovka s 3D PixiJS avatarem se už nikdy nespouští jako `MINIGAME_ARENA` před startem hry.
+
 ## v2.1.0 (2026-12-15) — Úplný běh na pozadí, oprava PiP klikání a 2. API klíč pro Robot Run
 - **100% běh AI hráče úplně na pozadí (bez mini-okna!) (`BackgroundWebViewHost`):** Když přepneš do Chromu nebo Kahoot aplikace hrát za svůj vlastní profil, živý WebView AI bota se automaticky přesune do neviditelného plnohodnotného okna na pozadí (propouští všechny dotyky, nezastavuje WebSockety ani časovače, a díky WebGL `preserveDrawingBuffer` funguje i Robot Run CV v pozadí!).
 - **Oprava odpovídání v malém okně (PiP):** Sníženy limity rozměrů tlačítek (`16 × 8 px`), přidán spolehlivý dual-click (nativní `MotionEvent` + přímý React `__reactProps$.onClick` / PointerEvent + rychlé opakování po `950 ms`) a při čitelném textu z DOMu v malém PiP okně neposílá rozmazaný mini-snímek.

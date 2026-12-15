@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.PictureInPictureParams
 import android.content.Context
 import android.content.res.Configuration
+import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
@@ -54,10 +55,13 @@ class MainActivity : ComponentActivity() {
 
     private val botController: KahootBotController by viewModels()
     private val inPipModeState = mutableStateOf(false)
+    private var isRequestingScreenCapture = false
+    private var hasAutoPromptedOverlayThisLaunch = false
 
     private val mediaProjectionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
+        isRequestingScreenCapture = false
         val data = result.data
         if (result.resultCode == Activity.RESULT_OK && data != null) {
             CornerOverlayService.start(this, result.resultCode, data)
@@ -74,15 +78,50 @@ class MainActivity : ComponentActivity() {
                     isInPipMode = inPipModeState.value,
                     onRequestEnterPip = { enterFloatingPip() },
                     onRequestStartOverlay = { requestScreenCaptureForOverlay() },
-                    onStopOverlay = { CornerOverlayService.stop(this) }
+                    onStopOverlay = { CornerOverlayService.stop(this) },
+                    onEnsureOverlayForAgentStart = { ensureOverlayStartedForAgent() }
                 )
+            }
+        }
+
+        // Při spuštění aplikace rovnou nabídni zapnutí čtverečku (primárně vpravo dole) + snímání celé obrazovky
+        window.decorView.post {
+            if (!hasAutoPromptedOverlayThisLaunch &&
+                botController.vault.isAutoStartOverlayEnabled() &&
+                botController.vault.hasApiKey() &&
+                Settings.canDrawOverlays(this) &&
+                !CornerOverlayService.isServiceRunning.value
+            ) {
+                hasAutoPromptedOverlayThisLaunch = true
+                requestScreenCaptureForOverlay()
             }
         }
     }
 
+    private fun ensureOverlayStartedForAgent() {
+        if (botController.vault.isAutoStartOverlayEnabled() &&
+            Settings.canDrawOverlays(this) &&
+            !CornerOverlayService.isServiceRunning.value &&
+            !isRequestingScreenCapture
+        ) {
+            requestScreenCaptureForOverlay()
+        }
+    }
+
+    /**
+     * Na Androidu 14+ (API 34+) vynutí režim „Celá obrazovka“ (createConfigForDefaultDisplay)
+     * místo výchozího „Jedna aplikace“, takže uživatel nemusí nic přepínat!
+     */
     private fun requestScreenCaptureForOverlay() {
+        if (isRequestingScreenCapture) return
         val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        mediaProjectionLauncher.launch(mgr.createScreenCaptureIntent())
+        val captureIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            mgr.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
+        } else {
+            mgr.createScreenCaptureIntent()
+        }
+        isRequestingScreenCapture = true
+        mediaProjectionLauncher.launch(captureIntent)
     }
 
     override fun onResume() {
@@ -98,6 +137,7 @@ class MainActivity : ComponentActivity() {
      */
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
+        if (isRequestingScreenCapture) return
         if (botController.uiState.value.isRunning) {
             if (botController.vault.isFullBackgroundModeEnabled() && Settings.canDrawOverlays(this)) {
                 botController.moveToHiddenBackgroundIfPossible()
@@ -109,6 +149,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
+        if (isRequestingScreenCapture) return
         if (botController.uiState.value.isRunning && !isInPictureInPictureMode && !isChangingConfigurations) {
             if (botController.vault.isFullBackgroundModeEnabled() && Settings.canDrawOverlays(this)) {
                 botController.moveToHiddenBackgroundIfPossible()
@@ -139,7 +180,8 @@ private fun KorectAsistentRoot(
     isInPipMode: Boolean,
     onRequestEnterPip: () -> Unit,
     onRequestStartOverlay: () -> Unit,
-    onStopOverlay: () -> Unit
+    onStopOverlay: () -> Unit,
+    onEnsureOverlayForAgentStart: () -> Unit
 ) {
     val config by controller.config.collectAsState()
     val uiState by controller.uiState.collectAsState()
@@ -205,6 +247,7 @@ private fun KorectAsistentRoot(
                     uiState = uiState,
                     isInPipMode = isInPipMode,
                     onRequestEnterPip = onRequestEnterPip,
+                    onEnsureOverlayForAgentStart = onEnsureOverlayForAgentStart,
                     onNavigateToSettings = { currentTab = 2 }
                 )
                 1 -> OverlayScreen(

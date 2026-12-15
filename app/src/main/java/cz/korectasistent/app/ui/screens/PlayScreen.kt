@@ -102,6 +102,7 @@ fun PlayScreen(
     uiState: BotUiState,
     isInPipMode: Boolean = false,
     onRequestEnterPip: () -> Unit = {},
+    onEnsureOverlayForAgentStart: () -> Unit = {},
     onNavigateToSettings: () -> Unit
 ) {
     if (uiState.isRunning) {
@@ -117,6 +118,7 @@ fun PlayScreen(
             controller = controller,
             config = config,
             uiState = uiState,
+            onEnsureOverlayForAgentStart = onEnsureOverlayForAgentStart,
             onNavigateToSettings = onNavigateToSettings
         )
     }
@@ -127,6 +129,7 @@ private fun SetupGameView(
     controller: KahootBotController,
     config: SessionConfig,
     uiState: BotUiState,
+    onEnsureOverlayForAgentStart: () -> Unit,
     onNavigateToSettings: () -> Unit
 ) {
     val context = LocalContext.current
@@ -497,9 +500,12 @@ private fun SetupGameView(
             }
         }
 
-        // Hlavní tlačítko START
+        // Hlavní tlačítko START (spustí AI hráče a rovnou zapne i Rohový Overlay + snímání celé obrazovky)
         Button(
-            onClick = { controller.startSession() },
+            onClick = {
+                controller.startSession()
+                onEnsureOverlayForAgentStart()
+            },
             modifier = Modifier
                 .fillMaxWidth()
                 .height(56.dp),
