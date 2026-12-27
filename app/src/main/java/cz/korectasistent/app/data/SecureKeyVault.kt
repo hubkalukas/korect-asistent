@@ -230,6 +230,11 @@ class SecureKeyVault(context: Context) {
         prefs.edit().putBoolean(KEY_FULL_BACKGROUND_MODE, enabled).apply()
     }
 
+    fun isWatchNotificationEnabled(): Boolean = prefs.getBoolean(KEY_WATCH_NOTIFICATION, true)
+    fun saveWatchNotificationEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_WATCH_NOTIFICATION, enabled).apply()
+    }
+
     fun recordApiCall() {
         val now = System.currentTimeMillis()
         val today = todayDateKey(now)
@@ -382,6 +387,7 @@ class SecureKeyVault(context: Context) {
         private const val KEY_BOT_API_CIPHERTEXT = "bot_api_ciphertext"
         private const val KEY_BOT_API_MASKED = "bot_api_masked"
         private const val KEY_FULL_BACKGROUND_MODE = "full_background_mode"
+        private const val KEY_WATCH_NOTIFICATION = "watch_symbol_notification_enabled"
         private const val KEY_LAST_NICKNAME = "last_nickname"
         private const val KEY_DEFAULT_TARGET = "default_target_percent"
         private const val KEY_DEFAULT_SPEED = "default_speed"

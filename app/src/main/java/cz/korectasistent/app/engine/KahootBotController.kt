@@ -23,7 +23,11 @@ import cz.korectasistent.app.data.GeminiQuizClient
 import cz.korectasistent.app.data.MistakeMemory
 import cz.korectasistent.app.data.SecureKeyVault
 import cz.korectasistent.app.data.VisualAnswerCache
+import cz.korectasistent.app.service.CornerOverlayService
 import cz.korectasistent.app.service.KahootKeepAliveService
+import cz.korectasistent.app.service.WatchNotifier
+import cz.korectasistent.app.model.OptionShape
+import cz.korectasistent.app.model.OverlayAnswerResult
 import cz.korectasistent.app.model.BotLogEntry
 import cz.korectasistent.app.model.BotUiState
 import cz.korectasistent.app.model.FeedbackOutcome
@@ -681,6 +685,24 @@ class KahootBotController(application: Application) : AndroidViewModel(applicati
                     sharingEnabled = sharingEnabled,
                     autoPushToOverlay = autoPushOverlay
                 )
+
+                // Pokud Rohový Overlay neběží (nebo neodesílá auto-push), pošli znak na hodinky rovnou odsud
+                val overlayWillSend = CornerOverlayService.isServiceRunning.value && sharingEnabled && autoPushOverlay
+                if (vault.isWatchNotificationEnabled() && !overlayWillSend) {
+                    val primaryIdx = decision.correctIndices.firstOrNull()
+                    val shape = OptionShape.fromIndex(primaryIdx)
+                    val textAnswer = decision.typedAnswer
+                        ?: primaryIdx?.let { optionTexts.getOrNull(it) }
+                        ?: shape.czechName
+                    WatchNotifier.sendSymbolToWatch(
+                        getApplication(),
+                        OverlayAnswerResult(
+                            optionShape = shape,
+                            correctIndices = decision.correctIndices,
+                            directAnswer = textAnswer
+                        )
+                    )
+                }
             }
 
             // Nastavitelné přirozené tempo odpovědi

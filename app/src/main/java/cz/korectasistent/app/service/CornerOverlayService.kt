@@ -561,6 +561,10 @@ class CornerOverlayService : Service() {
         val popupDisabled = vault.isPopupCardDisabled()
         val stealthOnly = vault.isStealthBadgeMode()
 
+        if (vault.isWatchNotificationEnabled()) {
+            WatchNotifier.sendSymbolToWatch(this, answer)
+        }
+
         if (answer.optionShape != OptionShape.UNKNOWN) {
             showStealthOptionBadge(answer.optionShape)
             if (!popupDisabled && !stealthOnly) {

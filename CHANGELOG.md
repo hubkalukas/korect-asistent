@@ -1,5 +1,12 @@
 # Changelog — Korect Asistent
 
+## v2.4.1 (2026-12-27) — Zrcadlení znaku na hodinky (Mi Band 11 NFC) v tichém režimu
+- **Odesílání znaku a barvy na chytrý náramek (`WatchNotifier`):**
+  - Nová karta **Hodinky (Mi Band 11 NFC)** v záložce *Rohový Overlay* s přepínačem **Odesílat znak na hodinky** (ve výchozím stavu zapnuto) a tlačítkem **Otestovat znak na hodinkách**.
+  - Při nalezení odpovědi (přes Rohový Overlay i samostatného AI Hráče) okamžitě pošle přehledný znak a barvu (`▲ Červená`, `◆ Modrá`, `● Žlutá`, `■ Zelená`, případně více znaků u multi-selectu) přes oficiální aplikaci **Mi Fitness** přímo na displej náramku.
+- **Skrytý režim na mobilu:** Notifikační kanál používá `IMPORTANCE_DEFAULT` bez zvuku a vibrací, `VISIBILITY_SECRET` pro zamčenou obrazovku a automatické smazání po 1,5 sekundě (`setTimeoutAfter(1500)`), takže na displeji telefonu nevyskakuje žádný horní banner, ale na hodinkách se znak spolehlivě zobrazí.
+- Přidány unit testy (`WatchNotifierTest`) pro formátování jednoho znaku, více znaků i textových odpovědí.
+
 ## v2.3.0 (2026-12-15) — Multiplayer Robot Run (vlastní panáček + BFS) a auto-start čtverečku vpravo dole
 - **Čtvereček primárně vpravo dole + automatický start do režimu „Celá obrazovka“:**
   - Výchozí pozice Rohového Overlaye je nyní **Vpravo dole (`BOTTOM_RIGHT`)**.

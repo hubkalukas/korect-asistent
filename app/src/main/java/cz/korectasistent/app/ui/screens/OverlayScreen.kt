@@ -1,8 +1,12 @@
 package cz.korectasistent.app.ui.screens
 
+import android.Manifest
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -27,6 +31,7 @@ import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.WarningAmber
+import androidx.compose.material.icons.filled.Watch
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -63,6 +68,7 @@ import cz.korectasistent.app.model.BotUiState
 import cz.korectasistent.app.model.CornerPosition
 import cz.korectasistent.app.model.KahootGameMode
 import cz.korectasistent.app.service.CornerOverlayService
+import cz.korectasistent.app.service.WatchNotifier
 import cz.korectasistent.app.ui.theme.AmberAccent
 import cz.korectasistent.app.ui.theme.CoralRed
 import cz.korectasistent.app.ui.theme.EmeraldSuccess
@@ -102,8 +108,22 @@ fun OverlayScreen(
     var autoStartOverlay by remember { mutableStateOf(vault.isAutoStartOverlayEnabled()) }
     var classicSharing by remember { mutableStateOf(vault.isClassicSingleQuerySharingEnabled()) }
     var autoPushClassic by remember { mutableStateOf(vault.isAutoPushClassicToOverlayEnabled()) }
+    var watchNotifyEnabled by remember { mutableStateOf(vault.isWatchNotificationEnabled()) }
+    var hasNotifPermission by remember { mutableStateOf(WatchNotifier.hasNotificationPermission(context)) }
+    var watchTestStatus by remember { mutableStateOf("") }
     var historyItems by remember { mutableStateOf(vault.getScanHistory()) }
     var usageStats by remember { mutableStateOf(vault.getApiUsageStats()) }
+
+    val notifPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasNotifPermission = granted || WatchNotifier.hasNotificationPermission(context)
+        if (hasNotifPermission) {
+            watchNotifyEnabled = true
+            vault.saveWatchNotificationEnabled(true)
+            WatchNotifier.ensureChannel(context)
+        }
+    }
 
     LaunchedEffect(historyVersion, isOverlayRunning, uiState.accuracy.currentQuestionNumber) {
         historyItems = vault.getScanHistory()
@@ -266,6 +286,95 @@ fun OverlayScreen(
                     color = SlateTextSecondary,
                     fontSize = 12.sp,
                     lineHeight = 17.sp
+                )
+            }
+        }
+
+        // Karta 1B: Odesílání znaku na hodinky (Mi Band 11 NFC přes Mi Fitness)
+        Card(
+            colors = CardDefaults.cardColors(containerColor = SlateSurface),
+            border = BorderStroke(1.dp, SlateBorder),
+            shape = RoundedCornerShape(18.dp)
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(Icons.Default.Watch, contentDescription = null, tint = IndigoLight)
+                    Text(
+                        text = "Hodinky (Mi Band 11 NFC)",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = Color.White
+                    )
+                }
+
+                ToggleRow(
+                    title = "Odesílat znak na hodinky",
+                    subtitle = "Po nalezení odpovědi ihned pošle na náramek přehledný znak a barvu (např. ▲ Červená / ◆ Modrá).",
+                    checked = watchNotifyEnabled,
+                    onCheckedChange = { enabled ->
+                        if (enabled && !WatchNotifier.hasNotificationPermission(context) &&
+                            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                        ) {
+                            notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        } else {
+                            watchNotifyEnabled = enabled
+                            vault.saveWatchNotificationEnabled(enabled)
+                            if (enabled) WatchNotifier.ensureChannel(context)
+                        }
+                    }
+                )
+
+                if (!hasNotifPermission && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    OutlinedButton(
+                        onClick = { notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) },
+                        border = BorderStroke(1.dp, AmberAccent.copy(alpha = 0.6f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Povolit oznámení pro hodinky", color = AmberAccent, fontSize = 13.sp)
+                    }
+                }
+
+                OutlinedButton(
+                    onClick = {
+                        if (!WatchNotifier.hasNotificationPermission(context) &&
+                            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                        ) {
+                            notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        } else {
+                            val sent = WatchNotifier.sendTestSymbol(context)
+                            watchTestStatus = if (sent != null) {
+                                "Odesláno na hodinky: ${sent.symbol} ${sent.czechName}"
+                            } else {
+                                "Povol nejdřív oznámení pro Korect Asistent."
+                            }
+                        }
+                    },
+                    border = BorderStroke(1.dp, IndigoLight.copy(alpha = 0.55f)),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Otestovat znak na hodinkách", color = IndigoLight, fontWeight = FontWeight.SemiBold)
+                }
+
+                if (watchTestStatus.isNotBlank()) {
+                    Text(
+                        text = watchTestStatus,
+                        color = EmeraldSuccess,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+
+                Text(
+                    text = "Na mobilu nevyskakuje banner a po 1,5 s se samo smaže. V Mi Fitness → Zařízení → Oznámení aplikací zapni Korect Asistent (a vypni volbu „Jen při zamčeném telefonu“).",
+                    color = SlateTextSecondary,
+                    fontSize = 12.sp,
+                    lineHeight = 16.sp
                 )
             }
         }
